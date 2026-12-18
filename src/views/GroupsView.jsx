@@ -1,1143 +1,4109 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { StudentDetailView } from './StudentDetailView';
-import { 
-  User, FileText, Plus, Users, Grid, CheckCircle, ChevronRight, RefreshCw, ChevronLeft, Printer, MessageSquare, Send, Folder, Edit3, X, Search, GraduationCap, Activity, Shield, MapPin, Phone, Download 
+import { normalizeAppConfig, canAccessModule } from '../config';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  User,
+  FileText,
+  Plus,
+  Users,
+  Grid,
+  ChevronRight,
+  Printer,
+  MessageSquare,
+  Send,
+  Edit3,
+  X,
+  Search,
+  Settings2,
+  UserPlus,
+  UsersRound,
+  Save,
+  Zap,
+  Phone,
+  Mail,
+  MapPin,
+  CalendarDays,
+  Clock3,
+  ExternalLink,
+  Trash2,
+  Check
 } from 'lucide-react';
-import { doc, updateDoc, collection, query, orderBy, onSnapshot, addDoc, serverTimestamp, arrayUnion, arrayRemove, increment, where } from 'firebase/firestore';
+import {
+  doc,
+  updateDoc,
+  deleteDoc,
+  collection,
+  query,
+  orderBy,
+  onSnapshot,
+  addDoc,
+  serverTimestamp
+} from 'firebase/firestore';
+import { createGroup, updateGroup } from '../data/groups';
+import {
+  createStaffGroupAssignment,
+  closeStaffGroupAssignment,
+  getStaffGroupAssignmentsForGroup,
+  createStudentGroupAssignment,
+  closeStudentGroupAssignment
+} from '../data/assignments';
+import { COLLECTIONS } from '../data/collections';
+import { useStudents, useStaff } from '../data/hooks';
 
-// -------------------------------------------------------------
-// FUNCIONES AUXILIARES DE FECHAS Y EDAD (SANEAMIENTO)
-// -------------------------------------------------------------
-const calculateAge = (d) => { 
-  if (!d) return '-'; 
-  const t = new Date(); 
-  const b = new Date(d); 
-  let a = t.getFullYear() - b.getFullYear(); 
-  const m = t.getMonth() - b.getMonth(); 
-  if (m < 0 || (m === 0 && t.getDate() < b.getDate())) a--; 
-  return a; 
+const BASE = (db, appId, collectionName) =>
+  collection(db, 'artifacts', appId, 'public', 'data', collectionName);
+
+const DOC = (db, appId, collectionName, id) =>
+  doc(db, 'artifacts', appId, 'public', 'data', collectionName, id);
+
+const normalizeText = value =>
+  String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+
+const calculateAge = birthDate => {
+  if (!birthDate) return null;
+  try {
+    const raw = String(birthDate);
+    const birth = new Date(raw.includes('T') ? raw : `${raw}T12:00:00`);
+    const today = new Date();
+    let age = today.getFullYear() - birth.getFullYear();
+    const m = today.getMonth() - birth.getMonth();
+    if (m < 0 || (m === 0 && today.getDate() < birth.getDate())) age--;
+    return age;
+  } catch {
+    return null;
+  }
 };
 
-const getSafeDate = (d) => { 
-  if (!d) return ''; 
-  try { return d.includes('T') ? d.split('T')[0] : d; } catch(e) { return ''; } 
+const formatDate = value => {
+  if (!value) return '';
+  try {
+    if (value?.toDate) return value.toDate().toLocaleDateString('es-AR');
+    const raw = String(value);
+    const date = new Date(raw.includes('T') ? raw : `${raw}T12:00:00`);
+    if (Number.isNaN(date.getTime())) return '';
+    return date.toLocaleDateString('es-AR');
+  } catch {
+    return '';
+  }
 };
 
-const checkCudStatus = (cudDate) => {
-  if (!cudDate || cudDate === "") return { status: 'none', text: 'Sin fecha' };
-  const today = new Date();
-  const exp = new Date(cudDate + 'T00:00:00');
-  const diffTime = exp - today;
-  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-  if (diffDays < 0) return { status: 'expired', text: 'Vencido' };
-  if (diffDays <= 90) return { status: 'warning', text: `Vence en ${diffDays} días` };
-  return { status: 'ok', text: 'Vigente' };
+const formatDateTime = value => {
+  if (!value) return '';
+  try {
+    const date = value?.toDate ? value.toDate() : new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    return `${date.toLocaleDateString('es-AR')} · ${date.toLocaleTimeString('es-AR', {
+      hour: '2-digit',
+      minute: '2-digit'
+    })}`;
+  } catch {
+    return '';
+  }
 };
 
-export function GroupsView({ user, db, appId, setActiveTab, onSelectStudent }) {
-  const [students, setStudents] = useState([]);
-  const [usersList, setUsersList] = useState([]); 
-  const [turn, setTurn] = useState('morning'); 
-  const [selectedStudent, setSelectedStudent] = useState(null);
-  const [fullFileStudent, setFullFileStudent] = useState(null);
-  const [showBitacoraModal, setShowBitacoraModal] = useState(null); 
-  const [groupMessages, setGroupMessages] = useState({});
+const escapeHtml = value =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+
+// Colores institucionales: se leen desde Configuración > Apariencia.
+const normalizeHexColor = (value, fallback) => {
+  const color = String(value || '').trim();
+  if (/^#[0-9a-f]{6}$/i.test(color)) return color;
+  if (/^#[0-9a-f]{3}$/i.test(color)) {
+    return `#${color.slice(1).split('').map(char => char + char).join('')}`;
+  }
+  return fallback;
+};
+
+const colorWithAlpha = (hexColor, alpha = 0.1) => {
+  const hex = normalizeHexColor(hexColor, '#000000').slice(1);
+  const value = parseInt(hex, 16);
+  const red = (value >> 16) & 255;
+  const green = (value >> 8) & 255;
+  const blue = value & 255;
+  return `rgba(${red}, ${green}, ${blue}, ${alpha})`;
+};
+
+const getAssignmentPlacements = assignment => {
+  if (!assignment) return [];
+  if (Array.isArray(assignment.placements) && assignment.placements.length > 0) {
+    return assignment.placements;
+  }
+  const groupId = assignment.groupId || '';
+  const turnIds = Array.isArray(assignment.turnIds) ? assignment.turnIds : [];
+  if (!groupId) return [];
+  if (turnIds.length === 0) return [{ groupId, turnId: '' }];
+  return turnIds.map(turnId => ({ groupId, turnId }));
+};
+
+const getCurrentAssignment = student =>
+  student?.groupAssignments?.find(
+    assignment => assignment.status === 'active' && !assignment.validTo
+  ) || null;
+
+const INCIDENT_TYPES = [
+  {
+    label: 'Trabajó muy bien',
+    emoji: '🌟',
+    severity: 'positive',
+    className: 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+  },
+  {
+    label: 'Buena disposición',
+    emoji: '😊',
+    severity: 'positive',
+    className: 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+  },
+  {
+    label: 'Logro / aprendizaje',
+    emoji: '🏆',
+    severity: 'positive',
+    className: 'bg-teal-50 border-teal-200 text-teal-800 hover:bg-teal-100'
+  },
+  {
+    label: 'Participación',
+    emoji: '🙌',
+    severity: 'positive',
+    className: 'bg-cyan-50 border-cyan-200 text-cyan-800 hover:bg-cyan-100'
+  },
+  {
+    label: 'Crisis / desregulación',
+    emoji: '😭',
+    severity: 'medium',
+    className: 'bg-orange-50 border-orange-200 text-orange-800 hover:bg-orange-100'
+  },
+  {
+    label: 'Conflicto / agresión',
+    emoji: '✊',
+    severity: 'high',
+    className: 'bg-red-50 border-red-200 text-red-800 hover:bg-red-100'
+  },
+  {
+    label: 'Fuga / intento',
+    emoji: '🏃',
+    severity: 'high',
+    className: 'bg-red-50 border-red-200 text-red-800 hover:bg-red-100'
+  },
+  {
+    label: 'Ausentismo',
+    emoji: '🏠',
+    severity: 'medium',
+    className: 'bg-blue-50 border-blue-200 text-blue-800 hover:bg-blue-100'
+  }
+];
+
+export function GroupsView({
+  user,
+  db,
+  appId,
+  setActiveTab,
+  onSelectStudent
+}) {
+  const { students } = useStudents(db, appId, { activeOnly: true });
+  const { staff: staffList } = useStaff(db, appId, { activeOnly: true });
+
+  const [groups, setGroups] = useState([]);
+  const [staffAssignments, setStaffAssignments] = useState([]);
+  const [institutionConfig, setInstitutionConfig] = useState(() =>
+    normalizeAppConfig({})
+  );
+
+  const [selectedTurnId, setSelectedTurnId] = useState('all');
   const [selectedGroupDetails, setSelectedGroupDetails] = useState(null);
-  const [showMobileChat, setShowMobileChat] = useState(false);
-  const [informeEpoca, setInformeEpoca] = useState(1);
-  const [newNote, setNewNote] = useState("");
+  const [managingMembersGroup, setManagingMembersGroup] = useState(null);
+  const [savingMemberId, setSavingMemberId] = useState(null);
+  const [selectedStudent, setSelectedStudent] = useState(null);
+  const [showBitacoraModal, setShowBitacoraModal] = useState(null);
+  const [bitacoraEntries, setBitacoraEntries] = useState([]);
+  const [groupMessages, setGroupMessages] = useState({});
+  const [editingGroup, setEditingGroup] = useState(null);
+  const [staffSelections, setStaffSelections] = useState({});
+  const [updatingGroup, setUpdatingGroup] = useState(false);
+  const [newNote, setNewNote] = useState('');
   const [isWriting, setIsWriting] = useState(false);
   const [savingIncident, setSavingIncident] = useState(false);
-  const [editingGroup, setEditingGroup] = useState(null);
-  const [updatingGroup, setUpdatingGroup] = useState(false);
+  const [editingBitacoraEntry, setEditingBitacoraEntry] = useState(null);
+  const [editingBitacoraText, setEditingBitacoraText] = useState('');
   const [showPrintOptions, setShowPrintOptions] = useState(false);
   const [groupsToPrint, setGroupsToPrint] = useState([]);
-  const [printMode, setPrintMode] = useState('students'); // 'students' o 'staff'
-  const [viewMode, setViewMode] = useState('Sede'); 
-  const [socialCases, setSocialCases] = useState([]);
+  const [printMode, setPrintMode] = useState('students');
+  // Selección de datos que se incluirán en la impresión de grupos.
+  // Se comparte para imprimir todos los grupos o uno en particular.
+  const [printFields, setPrintFields] = useState({
+    photo: true,
+    fullName: true,
+    dni: true,
+    age: true,
+    birthDate: true,
+    level: false,
+    healthInsurance: false,
+    address: false,
+    phoneEmail: false,
+    familyContacts: false,
+    emergencyContact: false,
+    cud: false
+  });
+  const [searchTerm, setSearchTerm] = useState('');
 
-  const scrollRef = useRef(null);
-  const scroll = (direction) => { if (scrollRef.current) { const amount = 350; scrollRef.current.scrollBy({ left: direction === 'left' ? -amount : amount, behavior: 'smooth' }); } };
+  const institutionMode = institutionConfig?.institutionMode || 'school';
+  const customLabels = institutionConfig?.labels || {};
 
-  const isManagement = ['admin', 'super-admin', 'Equipo Directivo', 'Equipo Técnico', 'Administración', 'Dirección Inclusión', 'Equipo Técnico Inclusión'].includes(user.role) || user.rol === 'admin';
+  const brandPrimary = normalizeHexColor(institutionConfig?.primaryColor, '#6d28d9');
+  const brandSecondary = normalizeHexColor(institutionConfig?.secondaryColor, '#f97316');
+  const brandBackground = normalizeHexColor(institutionConfig?.backgroundColor, '#f8fafc');
+  const brandText = normalizeHexColor(institutionConfig?.textColor, '#1e293b');
+  const brandPrimarySoft = colorWithAlpha(brandPrimary, 0.10);
+  const brandSecondarySoft = colorWithAlpha(brandSecondary, 0.12);
 
-  const INCIDENT_TYPES = [
-    { label: "Trabajó Muy Bien", emoji: "🌟", severity: "positive", color: "bg-emerald-100 border-emerald-300 text-emerald-800" },
-    { label: "Buena Conducta", emoji: "😇", severity: "positive", color: "bg-emerald-100 border-emerald-300 text-emerald-800" },
-    { label: "Crisis Llanto", emoji: "😭", severity: "medium", color: "bg-orange-100 border-orange-300 text-orange-800" },
-    { label: "Agresión / Violencia", emoji: "👊", severity: "high", color: "bg-red-100 border-red-300 text-red-800" },
-    { label: "Fuga / Intento", emoji: "🏃", severity: "high", color: "bg-red-100 border-red-300 text-red-800" },
-    { label: "Ausentismo", emoji: "🏠", severity: "medium", color: "bg-blue-100 border-blue-300 text-blue-800" }, 
-  ];
-  
+  const personLabel = (
+    customLabels.person && customLabels.person !== 'Estudiante'
+      ? customLabels.person
+      : institutionMode === 'day_center'
+      ? 'concurrente'
+      : institutionMode === 'clinic'
+      ? 'paciente'
+      : customLabels.person || 'estudiante'
+  ).toLowerCase();
 
- useEffect(() => {
-    if (!db || !appId) return;
-    const unsubS = onSnapshot(query(collection(db, 'artifacts', appId, 'public', 'data', 'students'), where('isActive', '==', true)), (snap) => setStudents(snap.docs.map(d => ({ id: d.id, ...d.data() }))));
-    const unsubU = onSnapshot(query(collection(db, 'artifacts', appId, 'public', 'data', 'users'), orderBy('lastName', 'asc')), (snap) => setUsersList(snap.docs.map(d => ({ id: d.id, ...d.data() }))));
-    const unsubGM = onSnapshot(query(collection(db, 'artifacts', appId, 'public', 'data', 'group_mural'), orderBy('createdAt', 'desc')), (snap) => {
-      const msgs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      setGroupMessages(msgs.reduce((acc, m) => { if (!acc[m.groupName]) acc[m.groupName] = []; acc[m.groupName].push(m); return acc; }, {}));
-    });
-    // --- ESCUCHA DE SOCIAL CASES ---
-    const unsubSocial = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'social_cases'), (snap) => {
-      setSocialCases(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
-    return () => { unsubS(); unsubU(); unsubGM(); if (typeof unsubSocial === 'function') unsubSocial(); };
-  }, [db, appId]);
+  const personLabelPlural = (
+    customLabels.people && customLabels.people !== 'Estudiantes'
+      ? customLabels.people
+      : institutionMode === 'day_center'
+      ? 'concurrentes'
+      : institutionMode === 'clinic'
+      ? 'pacientes'
+      : customLabels.people || 'estudiantes'
+  ).toLowerCase();
 
-  const gruposFinales = React.useMemo(() => {
-    const suf = turn === 'morning' ? 'Morning' : 'Afternoon';
+  const groupLabel = (
+    customLabels.group && customLabels.group !== 'Grupo'
+      ? customLabels.group
+      : institutionMode === 'day_center'
+      ? 'taller'
+      : institutionMode === 'clinic'
+      ? 'espacio'
+      : customLabels.group || 'grupo'
+  ).toLowerCase();
 
-    const grouped = students.reduce((acc, s) => {
-      const studentModality = s.modality || 'Sede';
-      if (studentModality !== viewMode) return acc;
+  const groupLabelPlural = (
+    customLabels.groups && customLabels.groups !== 'Grupos'
+      ? customLabels.groups
+      : institutionMode === 'day_center'
+      ? 'talleres'
+      : institutionMode === 'clinic'
+      ? 'espacios'
+      : customLabels.groups || 'grupos'
+  ).toLowerCase();
 
-      const gName = viewMode === 'Sede' ? s[`group${suf}`] : (s[`dai${suf}`] || 'SIN DAI ASIGNADA');
-      const teacherName = s[`teacher${suf}`];
-      const teacher2Name = s[`teacher2${suf}`];
-      const auxName = s[`aux${suf}`];
-      const daiName = s[`dai${suf}`];
+  const isManagement =
+    user?.rol === 'admin' ||
+    user?.rol === 'super-admin' ||
+    user?.accessRoleId === 'admin' ||
+    canAccessModule(institutionConfig, user?.role, 'admin') ||
+    [
+      'admin',
+      'super-admin',
+      'Equipo Directivo',
+      'Equipo Técnico',
+      'Administración'
+    ].includes(user?.role);
 
-      if (!isManagement) {
-        const userMatches = 
-          teacherName === user.fullName || 
-          teacher2Name === user.fullName || 
-          auxName === user.fullName || 
-          daiName === user.fullName;
-
-        if (!userMatches) return acc;
-      }
-
-      if (!gName) return acc;
-      
-      if (!acc[gName]) { 
-        acc[gName] = { 
-          name: gName, 
-          students: [], 
-          teacher: viewMode === 'Sede' ? (s[`teacher${suf}`] || '') : gName, 
-          teacher2: s[`teacher2${suf}`] || '',
-          aux: viewMode === 'Sede' ? (s[`aux${suf}`] || '') : (s.originSchool || 'Escuela común'),
-          profePlastica: s.profePlastica || '',
-          profeMusica: s.profeMusica || '',
-          profeEF: s.profeEF || '',
-          profePsico: s.profePsico || '',
-          classroom: viewMode === 'Sede' ? s.classroom : s.originGrade, 
-          driveLink: s[`driveLink${suf}`], 
-          institucionalDrive: s.institucionalDrive,
-          stats: { varones: 0, mujeres: 0, conDI: 0, conTEA: 0 }
+  const scheduleTypeOptions = useMemo(
+    () =>
+      (Array.isArray(institutionConfig.scheduleTypes)
+        ? institutionConfig.scheduleTypes
+        : []
+      ).map((item, index) => {
+        if (typeof item === 'string') {
+          return {
+            id: item.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+            name: item
+          };
+        }
+        return {
+          id: item?.id || `jornada_${index + 1}`,
+          name: item?.name || item?.label || `Jornada ${index + 1}`
         };
-      }
+      }),
+    [institutionConfig.scheduleTypes]
+  );
 
-      acc[gName].students.push(s);
+  const turnOptions = useMemo(
+    () =>
+      (Array.isArray(institutionConfig.turns)
+        ? institutionConfig.turns
+        : []
+      ).map((turn, index) => {
+        if (typeof turn === 'string') {
+          return {
+            id: `turno_${index + 1}`,
+            name: turn
+          };
+        }
+        return {
+          id: turn?.id || `turno_${index + 1}`,
+          name: turn?.name || turn?.label || `Turno ${index + 1}`
+        };
+      }),
+    [institutionConfig.turns]
+  );
 
-      const gender = s.gender?.toLowerCase() || '';
-      const dx = (s.dx || '')
-        .toUpperCase()
-        .trim()
-        .replace(/\./g, '')
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "");
+  const roleOptions = useMemo(
+    () =>
+      (Array.isArray(institutionConfig.roles)
+        ? institutionConfig.roles
+        : []
+      ).map((role, index) => {
+        if (typeof role === 'string') {
+          return {
+            id: role.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+            name: role,
+            requiredForGroup: false
+          };
+        }
+        return {
+          id: role?.id || `rol_${index + 1}`,
+          name: role?.name || role?.label || `Rol ${index + 1}`,
+          requiredForGroup: Boolean(role?.requiredForGroup)
+        };
+      }),
+    [institutionConfig.roles]
+  );
 
-      if (gender === 'masculino' || gender === 'v' || gender === 'm') acc[gName].stats.varones++;
-      if (gender === 'femenino' || gender === 'f') acc[gName].stats.mujeres++;
-      if (dx.includes('DI') || dx.includes('INTELECTUAL')) acc[gName].stats.conDI++;
-      if (dx.includes('TES') || dx.includes('EMOCIONAL') || dx.includes('CONDUCTA')) acc[gName].stats.conTEA++;
+  const defaultGroupRole =
+    roleOptions.find(role => role.requiredForGroup) ||
+    roleOptions[0] ||
+    null;
 
-      return acc;
-    }, {});
-
-    return Object.values(grouped).sort((a, b) => 
-      a.name.includes("INICIAL") ? -1 : a.name.localeCompare(b.name)
-    );
-  }, [students, turn, viewMode, user, isManagement]);
-
-  const imprimirBitacora = (student) => {
-      const getEdad = (d) => { if (!d) return '-'; const t = new Date(); const b = new Date(d); let a = t.getFullYear() - b.getFullYear(); const m = t.getMonth() - b.getMonth(); if (m < 0 || (m === 0 && t.getDate() < b.getDate())) a--; return a; };
-      const incidents = (student.incidents || []).slice().sort((a, b) => new Date(b.date) - new Date(a.date));
-
-      let h = `<html><head><title>Bitácora - ${student.lastName}</title>
-      <style>
-          @import url('https://fonts.googleapis.com/css2?family=Roboto:wght@400;700;900&display=swap');
-          body { font-family: 'Roboto', sans-serif; padding: 20px; color: #333; }
-          .header { display: flex; align-items: center; justify-content: space-between; border-bottom: 2px solid #7c3aed; padding-bottom: 15px; margin-bottom: 20px; }
-          .header-info { display: flex; flex-direction: column; }
-          .header-info h1 { margin: 0; color: #4c1d95; font-size: 20px; text-transform: uppercase; }
-          .header-info p { margin: 4px 0 0; font-size: 12px; color: #666; font-weight: bold; }
-          .photo { width: 80px; height: 80px; border-radius: 50%; object-fit: cover; border: 3px solid #7c3aed; }
-          .incident { border-left: 5px solid #ccc; padding: 12px 15px; margin-bottom: 15px; background: #f9fafb; border-radius: 0 8px 8px 0; page-break-inside: avoid; }
-          .incident.high { border-left-color: #ef4444; background: #fef2f2; }
-          .incident.medium { border-left-color: #f97316; background: #fff7ed; }
-          .incident.positive { border-left-color: #10b981; background: #ecfdf5; }
-          .inc-header { display: flex; justify-content: space-between; font-size: 10px; font-weight: 900; color: #888; text-transform: uppercase; margin-bottom: 8px; }
-          .inc-body { font-size: 13px; font-weight: 700; color: #333; line-height: 1.4; }
-          .inc-footer { font-size: 9px; font-weight: bold; color: #999; margin-top: 8px; text-transform: uppercase; border-top: 1px solid #eee; padding-top: 5px; }
-          .print-footer { text-align: center; font-size: 10px; color: #aaa; margin-top: 30px; border-top: 1px dashed #ccc; padding-top: 10px; }
-          @media print { body { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
-      </style></head><body>`;
-
-      h += `
-      <div class="header">
-          <div class="header-info">
-              <h1>BITÁCORA EXPRÉS: ${student.lastName}, ${student.firstName}</h1>
-              <p>DNI: ${student.dni || '-'} | Edad: ${getEdad(student.birthDate)} años | Modalidad: ${student.modality || 'Sede'}</p>
-              <p>Grupo/Asignación: ${student.groupMorning || student.groupAfternoon || student.daiMorning || student.daiAfternoon || 'Sin asignar'}</p>
-          </div>
-          ${student.photoUrl ? `<img class="photo" src="${student.photoUrl}" />` : ''}
-      </div>`;
-
-      if (!incidents || incidents.length === 0) {
-          h += `<p style="text-align:center; color:#999; font-style:italic;">No hay registros cargados en la bitácora de este alumno.</p>`;
-      } else {
-          incidents.forEach(inc => {
-              const dateObj = new Date(inc.date);
-              const dateStr = dateObj.toLocaleDateString('es-AR') + ' ' + dateObj.toLocaleTimeString('es-AR', {hour: '2-digit', minute:'2-digit'});
-              h += `
-              <div class="incident ${inc.severity || ''}">
-                  <div class="inc-header">
-                      <span>${dateStr}</span>
-                      <span>ORIGEN: AULA</span>
-                  </div>
-                  <div class="inc-body">
-                      ${inc.text || inc.type}
-                  </div>
-                  <div class="inc-footer">
-                      Registrado por: ${inc.author || 'Anónimo'}
-                  </div>
-              </div>`;
-          });
-      }
-
-      h += `<div class="print-footer">Documento generado el ${new Date().toLocaleDateString('es-AR')} - Sistema Juntos a la Par</div>`;
-      h += `</body></html>`;
-
-      const iframe = document.createElement('iframe');
-      iframe.style.position = 'fixed'; iframe.style.right = '0'; iframe.style.bottom = '0'; iframe.style.width = '0'; iframe.style.height = '0'; iframe.style.border = '0';
-      document.body.appendChild(iframe);
-      const doc = iframe.contentWindow.document;
-      doc.open();
-      doc.write(h);
-      doc.close();
-      
-      setTimeout(() => {
-          iframe.contentWindow.focus();
-          iframe.contentWindow.print();
-          setTimeout(() => { document.body.removeChild(iframe); }, 5000);
-      }, 500);
+  const normalizeRoles = roles => {
+    const result = Array.isArray(roles) ? [...roles] : [];
+    if (result.length === 0 && defaultGroupRole?.id) {
+      result.unshift(defaultGroupRole.id);
+    }
+    return [...new Set(result)];
   };
-// --- FUNCIÓN DE DESCARGA EXCEL EXCLUSIVA PARA ADMIN ---
-  const exportGroupsToExcel = () => {
-    if (!isManagement) return;
 
-    let csvContent = "\uFEFF"; // BOM para correcta lectura de tildes en Excel
-    csvContent += "GRUPO,APELLIDO Y NOMBRE,DNI,EDAD,GENERO,DIAGNOSTICO\n";
+  const getTurnLabel = turnId =>
+    turnOptions.find(turn => turn.id === turnId)?.name ||
+    turnOptions.find(
+      turn => normalizeText(turn.name) === normalizeText(turnId)
+    )?.name ||
+    turnId ||
+    '';
 
-    gruposFinales.forEach(g => {
-      g.students.sort((a, b) => a.lastName.localeCompare(b.lastName)).forEach(s => {
-        const grupoEscapes = `"${g.name.replace(/"/g, '""')}"`;
-        const nombreCompleto = `"${(s.lastName + ", " + s.firstName).replace(/"/g, '""')}"`;
-        const dni = `"${s.dni || ''}"`;
-        const edad = `"${calculateAge(s.birthDate)}"`;
-        const genero = `"${s.gender || ''}"`;
-        const dx = `"${(s.dx || '').replace(/"/g, '""')}"`;
+  const getRoleLabel = roleId =>
+    roleOptions.find(role => role.id === roleId)?.name ||
+    roleId ||
+    'Rol';
 
-        csvContent += `${grupoEscapes},${nombreCompleto},${dni},${edad},${genero},${dx}\n`;
-      });
+  const getScheduleTypeLabel = scheduleType =>
+    scheduleTypeOptions.find(item => item.id === scheduleType)?.name ||
+    scheduleType ||
+    '';
+
+  // Detecta automáticamente si corresponde Jornada Simple o Doble según los turnos reales en los que participa
+  const resolveScheduleTypeFromPlacements = (placements = [], fallbackSchedule = '') => {
+    if (!Array.isArray(placements) || placements.length === 0) return '';
+
+    const activeTurnIds = new Set();
+
+    placements.forEach(p => {
+      const grp = groups.find(g => g.id === p.groupId);
+      const groupTurns = Array.isArray(grp?.turnIds) && grp.turnIds.length > 0
+        ? grp.turnIds
+        : grp?.turnId
+        ? [grp.turnId]
+        : [];
+
+      if (groupTurns.length === 1) {
+        activeTurnIds.add(groupTurns[0]);
+      } else if (p.turnId && (groupTurns.length === 0 || groupTurns.includes(p.turnId))) {
+        activeTurnIds.add(p.turnId);
+      } else if (groupTurns[0]) {
+        activeTurnIds.add(groupTurns[0]);
+      }
     });
 
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.setAttribute("href", url);
-    link.setAttribute("download", `Informacion_Grupos_${turn.toUpperCase()}_${viewMode}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  };
-  const printGroups = (groupsList) => {
-    const iframe = document.createElement('iframe');
-    iframe.style.position = 'fixed'; iframe.style.right = '0'; iframe.style.bottom = '0'; iframe.style.width = '0'; iframe.style.height = '0'; iframe.style.border = '0';
-    document.body.appendChild(iframe);
-    
-    let h = `<html><head><style>
-      @page {
-        size: A4 landscape;
-        margin: 0.6cm;
-      }
-      body{font-family:sans-serif; padding:0; margin:0; color:#222;}
-      .group-page { 
-        page-break-inside: avoid; 
-        page-break-after: always; 
-      }
-      .group-page:last-child { page-break-after: avoid; }
-      .header{background:#f3f4f6; padding:10px 14px; border-left:5px solid #7c3aed; margin-bottom:10px; border-radius: 0 12px 12px 0;}
-      .header h2 { margin: 0; color: #7c3aed; text-transform: uppercase; font-size: 15px; }
-      .header-info { margin: 4px 0 0 0; font-size: 11px; color: #555; }
-      table{width:100%; border-collapse:collapse; font-size:10px;}
-      th{background:#7c3aed; color:white; padding:8px 6px; text-align:left; text-transform:uppercase; font-size:9.5px;}
-      td{border:1px solid #ddd; padding:6px; vertical-align: middle;}
-      .foto-print { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; background: #eee; display: block; margin: 0 auto; }
-      @media print { 
-        body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-        tr { page-break-inside: avoid; }
-      }
-    </style></head><body>`;
+    const isDouble = activeTurnIds.size > 1;
 
-    if (printMode === 'staff') {
-      h += `<h1>Listado de Organización de Staff - 2026</h1>
-            <table><thead><tr>
-              <th>Grupo / DAI</th>
-              <th>Docente Titular</th>
-              <th>Docente Pareja / Escuela</th>
-              <th>Auxiliar / Preceptor</th>
-              <th>Aula / Grado</th>
-            </tr></thead><tbody>`;
-      groupsList.forEach(g => {
-        h += `<tr>
-          <td><b>${g.name}</b></td>
-          <td>${g.teacher || '-'}</td>
-          <td>${g.teacher2 || g.aux || '-'}</td>
-          <td>${g.aux || '-'}</td>
-          <td>${g.classroom || '-'}</td>
-        </tr>`;
-      });
-      h += `</tbody></table>`;
-    } else {
-      const turnoTexto = turn === 'morning' ? 'Mañana' : 'Tarde';
-      
-      groupsList.forEach(g => {
-          h += `<div class="group-page">
-                  <div class="header">
-                    <h2>${g.name}</h2>
-                    <p class="header-info">
-                      <b>Docente:</b> ${g.teacher || 'Sin asignar'} &nbsp;|&nbsp; 
-                      <b>Auxiliar/Preceptora:</b> ${g.aux || 'Sin asignar'} &nbsp;|&nbsp; 
-                      <b>Turno:</b> ${turnoTexto}
-                    </p>
-                  </div>
-                  <table>
-                    <thead>
-                      <tr>
-                        <th style="width: 30px; text-align: center;">#</th>
-                        <th style="width: 45px; text-align: center;">Foto</th>
-                        <th>Nombre y Apellido</th>
-                        <th>DNI</th>
-                        <th>Edad</th>
-                        <th>Fecha de Nacimiento</th>
-                        <th>Género</th>
-                        <th>Diagnóstico</th>
-                      </tr>
-                    </thead>
-                    <tbody>`;
-          g.students.sort((a,b)=>a.lastName.localeCompare(b.lastName)).forEach((s, i) => {
-              const fotoHTML = s.photoUrl 
-                ? `<img src="${s.photoUrl}" class="foto-print" />` 
-                : `<div class="foto-print" style="line-height:32px; color:#aaa; text-align:center; font-size:13px; font-weight:bold;">${s.firstName[0]}</div>`;
-              
-              h += `<tr>
-                <td style="text-align: center;"><b>${i+1}</b></td>
-                <td>${fotoHTML}</td>
-                <td><b>${s.lastName}, ${s.firstName}</b></td>
-                <td>${s.dni || '-'}</td>
-                <td>${calculateAge(s.birthDate)} años</td>
-                <td>${getSafeDate(s.birthDate) || '-'}</td>
-                <td style="text-transform: capitalize;">${s.gender || '-'}</td>
-                <td style="text-transform: uppercase;">${s.dx || '-'}</td>
-              </tr>`;
-          });
-          h += `</tbody></table></div>`;
-      });
+    const doubleOption = scheduleTypeOptions.find(s => {
+      const name = normalizeText(s.name);
+      return name.includes('doble') || name.includes('completa');
+    });
+
+    const simpleOption =
+      scheduleTypeOptions.find(s => {
+        const name = normalizeText(s.name);
+        return !name.includes('doble') && !name.includes('completa');
+      }) || scheduleTypeOptions[0];
+
+    if (isDouble) {
+      return doubleOption?.id || 'doble_jornada';
     }
-    h += `</body></html>`;
-    const docIframe = iframe.contentWindow.document; docIframe.open(); docIframe.write(h); docIframe.close();
-    setTimeout(() => { iframe.contentWindow.focus(); iframe.contentWindow.print(); document.body.removeChild(iframe); }, 500);
+    return simpleOption?.id || fallbackSchedule || 'jornada_simple';
   };
 
-  const handleToggleInformeGrupo = async (estudiante, numeroInforme) => {
-    const campo = `informe${numeroInforme}`;
-    const info = estudiante[campo] || { status: 'Pendiente' };
-    const proximo = { 'Pendiente': 'Hecho', 'Hecho': 'Impreso', 'Impreso': 'Enviado', 'Enviado': 'Archivado' }[info.status] || 'Pendiente';
-    
+  // Agregar o quitar un estudiante/concurrente de un grupo/taller directamente desde Organización
+  const handleToggleStudentInGroup = async (student, group, turnId = '') => {
+    if (!db || !appId || !student?.personId || !group?.id) return;
+    setSavingMemberId(student.personId);
+
     try {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', estudiante.id), { 
-        [campo]: { status: proximo, updatedAt: new Date().toISOString() } 
-      });
+      const currentAssignment = getCurrentAssignment(student);
+      const existingPlacements = getAssignmentPlacements(currentAssignment);
+      const effectiveTurnId =
+        turnId ||
+        (Array.isArray(group.turnIds) && group.turnIds[0]) ||
+        turnOptions[0]?.id ||
+        '';
 
-      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'activity_log'), {
-        userName: user.firstName || user.fullName,
-        userId: user.id,
-        action: "Estado de Informe",
-        details: `Informe ${numeroInforme} de ${estudiante.lastName} pasó a: ${proximo}`,
-        timestamp: serverTimestamp()
-      });
+      const currentGroupPlacements = existingPlacements.filter(
+        placement => placement.groupId === group.id
+      );
+      const alreadyInSelectedTurn = currentGroupPlacements.some(
+        placement => placement.turnId === effectiveTurnId
+      );
 
-      if (proximo === 'Hecho' || proximo === 'Archivado') {
-        const userRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', user.id);
-        await updateDoc(userRef, { score: increment(20) });
+      let nextPlacements;
+      if (alreadyInSelectedTurn || (!turnId && currentGroupPlacements.length > 0)) {
+        // Si ya pertenece a este grupo/turno, se quita esa asignación.
+        // Cuando la acción no especifica turno, se quitan las asignaciones del grupo.
+        nextPlacements = existingPlacements.filter(placement => {
+          if (placement.groupId !== group.id) return true;
+          return turnId ? placement.turnId !== effectiveTurnId : false;
+        });
+      } else if (currentGroupPlacements.length > 0 && turnId) {
+        // Si ya estaba en el grupo en otro turno, se mueve al turno elegido
+        // en lugar de duplicar el mismo grupo dentro del legajo.
+        let replaced = false;
+        nextPlacements = existingPlacements.map(placement => {
+          if (placement.groupId !== group.id) return placement;
+          if (replaced) return null;
+          replaced = true;
+          return { ...placement, turnId: effectiveTurnId };
+        }).filter(Boolean);
+      } else {
+        nextPlacements = [
+          ...existingPlacements,
+          { groupId: group.id, turnId: effectiveTurnId }
+        ];
       }
 
-      const nuevosEstudiantes = selectedGroupDetails.students.map(s => s.id === estudiante.id ? { ...s, [campo]: { status: proximo } } : s);
-      setSelectedGroupDetails({ ...selectedGroupDetails, students: nuevosEstudiantes });
-    } catch (e) { console.error(e); }
+      if (currentAssignment?.id) {
+        await closeStudentGroupAssignment(db, appId, currentAssignment.id);
+      }
+
+      if (nextPlacements.length > 0) {
+        const nextScheduleType = resolveScheduleTypeFromPlacements(
+          nextPlacements,
+          currentAssignment?.scheduleType
+        );
+
+        await createStudentGroupAssignment(db, appId, {
+          studentId: student.personId,
+          placements: nextPlacements,
+          scheduleType: nextScheduleType
+        });
+      }
+    } catch (error) {
+      console.error('Error al actualizar integrante del grupo:', error);
+      alert(`No se pudo actualizar la asignación: ${error.message}`);
+    } finally {
+      setSavingMemberId(null);
+    }
   };
 
-  const handleUpdateGroup = async (e) => {
-    e.preventDefault(); 
-    if (!editingGroup) return; 
-    setUpdatingGroup(true);
-    const fd = new FormData(e.target);
-    const suf = turn === 'morning' ? 'Morning' : 'Afternoon';
-    
-    const updates = { 
-      [`group${suf}`]: fd.get('groupName'), 
-      classroom: fd.get('classroom'),
-      [`teacher${suf}`]: fd.get('teacher') || editingGroup.teacher || "",
-      [`teacher2${suf}`]: fd.get('teacher2') || editingGroup.teacher2 || "",
-      [`aux${suf}`]: fd.get('aux') || editingGroup.aux || "",
-      
-      profePlastica: fd.get('profePlastica') || editingGroup.profePlastica || "",
-      profeMusica: fd.get('profeMusica') || editingGroup.profeMusica || "",
-      profeEF: fd.get('profeEF') || editingGroup.profeEF || "",
-      profePsico: fd.get('profePsico') || editingGroup.profePsico || "",
-      
-      [`driveLink${suf}`]: fd.get('driveLink') || editingGroup.driveLink || "",
-      institucionalDrive: fd.get('institucionalDrive') || editingGroup.institucionalDrive || ""
+  useEffect(() => {
+    if (!db || !appId) return undefined;
+
+    const unsubs = [
+      onSnapshot(
+        doc(db, 'artifacts', appId, 'public', 'data', 'config', 'institution'),
+        snapshot => {
+          setInstitutionConfig(
+            normalizeAppConfig(snapshot.exists() ? snapshot.data() : {})
+          );
+        }
+      ),
+      onSnapshot(BASE(db, appId, COLLECTIONS.GROUPS), snapshot => {
+        setGroups(
+          snapshot.docs
+            .map(item => ({ id: item.id, ...item.data() }))
+            .filter(group => group.active !== false)
+            .sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+        );
+      }),
+      onSnapshot(
+        BASE(db, appId, COLLECTIONS.STAFF_GROUP_ASSIGNMENTS),
+        snapshot => {
+          setStaffAssignments(
+            snapshot.docs.map(item => ({ id: item.id, ...item.data() }))
+          );
+        }
+      ),
+      onSnapshot(
+        query(BASE(db, appId, COLLECTIONS.STUDENT_BITACORA), orderBy('date', 'desc')),
+        snapshot => {
+          setBitacoraEntries(
+            snapshot.docs.map(item => ({ id: item.id, ...item.data() }))
+          );
+        }
+      ),
+      onSnapshot(
+        query(BASE(db, appId, 'group_mural'), orderBy('createdAt', 'desc')),
+        snapshot => {
+          const messages = snapshot.docs.map(item => ({
+            id: item.id,
+            ...item.data()
+          }));
+          const grouped = messages.reduce((acc, message) => {
+            const key = message.groupId || message.groupName || 'sin-grupo';
+            if (!acc[key]) acc[key] = [];
+            acc[key].push(message);
+            return acc;
+          }, {});
+          setGroupMessages(grouped);
+        }
+      )
+    ];
+
+    return () => {
+      unsubs.forEach(unsubscribe => {
+        if (typeof unsubscribe === 'function') unsubscribe();
+      });
     };
-    
-    try {
-      const promises = editingGroup.students.map(s => updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', s.id), updates));
-      await Promise.all(promises);
-      setEditingGroup(null);
-      alert("✅ Datos del grupo actualizados.");
-    } catch (err) { 
-      alert("Error: " + err.message); 
-    } finally { 
-      setUpdatingGroup(false); 
-    }
-  };
+  }, [db, appId]);
+  const gruposFinales = useMemo(() => {
+    const normalizedSearch =
+      normalizeText(searchTerm);
 
-  const deleteIncident = async (studentId, inc) => {
-    if (!confirm("⚠️ ¿Seguro que querés borrar este registro de la bitácora?")) return;
-    try {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', studentId), {
-        incidents: arrayRemove(inc)
+    return groups
+      .filter(group => {
+        if (
+          selectedTurnId === 'all'
+        ) {
+          return true;
+        }
+
+        const turnIds =
+          Array.isArray(group.turnIds)
+            ? group.turnIds
+            : group.turnId
+            ? [group.turnId]
+            : [];
+
+        return turnIds.includes(
+          selectedTurnId
+        );
+      })
+      .filter(group => {
+        if (!normalizedSearch) {
+          return true;
+        }
+
+        const searchable = normalizeText(
+          [
+            group.name,
+            group.classroom,
+            group.levelId,
+            group.sectionId
+          ]
+            .filter(Boolean)
+            .join(' ')
+        );
+
+        return searchable.includes(
+          normalizedSearch
+        );
+      })
+      .map(group => {
+        const turnIds =
+          Array.isArray(group.turnIds)
+            ? group.turnIds
+            : group.turnId
+            ? [group.turnId]
+            : [];
+
+        const studentsInGroup =
+          students.filter(student => {
+            const assignments =
+              student.groupAssignments || [];
+
+            return assignments.some(
+              assignment => {
+                const placements =
+                  getAssignmentPlacements(
+                    assignment
+                  );
+
+                return placements.some(
+                  placement => {
+                    if (
+                      placement.groupId !==
+                      group.id
+                    ) {
+                      return false;
+                    }
+
+                    if (
+                      selectedTurnId ===
+                      'all'
+                    ) {
+                      return true;
+                    }
+
+                    return (
+                      placement.turnId ===
+                      selectedTurnId
+                    );
+                  }
+                );
+              }
+            );
+          });
+
+        const staffByRole =
+          staffAssignments
+            .filter(
+              item =>
+                item.groupId ===
+                  group.id &&
+                item.status !== 'closed' &&
+                !item.validTo
+            )
+            .map(assignment => {
+              const person =
+                staffList.find(
+                  item =>
+                    item.id ===
+                    assignment.staffId
+                );
+
+              return {
+                ...assignment,
+                person,
+                roleName:
+                  getRoleLabel(
+                    assignment.roleId
+                  ),
+                name:
+                  person?.fullName ||
+                  `${person?.lastName || ''}, ${person?.firstName || ''}`.replace(
+                    /^, /,
+                    ''
+                  ) ||
+                  'Sin asignar'
+              };
+            });
+
+        return {
+          ...group,
+          turnIds,
+          turnLabels:
+            turnIds
+              .map(getTurnLabel)
+              .filter(Boolean),
+          enabledRoles:
+            normalizeRoles(
+              group.enabledRoles
+            ),
+          students:
+            studentsInGroup,
+          staffByRole
+        };
       });
-    } catch (e) {
-      console.error("Error al eliminar:", e);
-      alert("❌ No se pudo eliminar el registro.");
+  }, [
+    groups,
+    students,
+    staffList,
+    staffAssignments,
+    selectedTurnId,
+    searchTerm,
+    roleOptions
+  ]);
+
+  const assignedGroupsForStudent = student => {
+    const assignment = getCurrentAssignment(student);
+    if (!assignment) return [];
+
+    return getAssignmentPlacements(assignment)
+      .map(placement => {
+        const group = groups.find(item => item.id === placement.groupId);
+        if (!group) return null;
+
+        const groupTurns = Array.isArray(group.turnIds) && group.turnIds.length > 0
+          ? group.turnIds
+          : group.turnId
+          ? [group.turnId]
+          : [];
+
+        const effectiveTurnId =
+          groupTurns.length === 1
+            ? groupTurns[0]
+            : placement.turnId && (groupTurns.length === 0 || groupTurns.includes(placement.turnId))
+            ? placement.turnId
+            : groupTurns[0] || placement.turnId || '';
+
+        const turn =
+          turnOptions.find(item => item.id === effectiveTurnId) ||
+          turnOptions.find(
+            item => normalizeText(item.name) === normalizeText(effectiveTurnId)
+          );
+
+        return { group, turn };
+      })
+      .filter(Boolean);
+  };
+
+  const openCreateGroup = () => {
+    setStaffSelections({});
+
+    setEditingGroup({
+      isNew: true,
+      name: '',
+      siteId: '',
+      levelId: '',
+      sectionId: '',
+      turnIds:
+        turnOptions[0]
+          ? [turnOptions[0].id]
+          : [],
+      scheduleType:
+        scheduleTypeOptions[0]?.id ||
+        '',
+      enabledRoles:
+        normalizeRoles([]),
+      classroom: '',
+      driveLink: '',
+      institucionalDrive: ''
+    });
+  };
+
+  const openEditGroup = async group => {
+    setUpdatingGroup(true);
+
+    try {
+      const assignments =
+        await getStaffGroupAssignmentsForGroup(
+          db,
+          appId,
+          group.id
+        );
+
+      const selections = {};
+
+      assignments
+        .filter(
+          item =>
+            item.status !== 'closed' &&
+            !item.validTo
+        )
+        .forEach(item => {
+          selections[item.roleId] =
+            item.staffId;
+        });
+
+      setStaffSelections(
+        selections
+      );
+
+      setEditingGroup({
+        ...group,
+        enabledRoles:
+          normalizeRoles(
+            group.enabledRoles
+          ),
+        turnIds:
+          Array.isArray(group.turnIds)
+            ? group.turnIds
+            : group.turnId
+            ? [group.turnId]
+            : []
+      });
+    } catch (error) {
+      console.error(error);
+      alert(
+        `No se pudo abrir ${groupLabel}: ${error.message}`
+      );
+    } finally {
+      setUpdatingGroup(false);
     }
   };
 
-const handleSaveIncident = async (type, severity = "medium", text = "") => {
-  alert("¡Hiciste clic! Tipo recibido: " + type);
-    const activeStudent = showBitacoraModal || selectedStudent;
-    if (!activeStudent) return;
-    setSavingIncident(true);
-    
+  const handleUpdateGroup = async event => {
+    event.preventDefault();
+
+    if (!editingGroup) return;
+
+    setUpdatingGroup(true);
+
     try {
-      const entry = { 
-        date: new Date().toISOString(), 
-        type: text ? "Nota" : type, 
-        severity, 
-        text: text || type, 
-        author: user?.fullName || user?.firstName || "Docente", 
-        authorId: user?.id || "unknown" 
+      const form =
+        new FormData(
+          event.currentTarget
+        );
+
+      const name = String(
+        form.get('groupName') || ''
+      ).trim();
+
+      if (!name) {
+        throw new Error(
+          `El ${groupLabel} necesita un nombre.`
+        );
+      }
+
+      const turnIds = form.getAll(
+        'turnId'
+      );
+
+      const enabledRoles =
+        normalizeRoles(
+          form.getAll('roleId')
+        );
+
+      const isSchool =
+        institutionMode === 'school';
+
+      const groupData = {
+        name,
+        siteId:
+          String(
+            form.get('siteId') ||
+              ''
+          ).trim() || null,
+        levelId: isSchool
+          ? String(
+              form.get('levelId') ||
+                ''
+            ).trim() || null
+          : null,
+        sectionId: isSchool
+          ? String(
+              form.get('sectionId') ||
+                ''
+            ).trim() || null
+          : null,
+        turnIds,
+        scheduleType: isSchool
+          ? form.get('scheduleType') ||
+            null
+          : null,
+        enabledRoles,
+        classroom: String(
+          form.get('classroom') || ''
+        ).trim(),
+        institucionalDrive:
+          String(
+            form.get(
+              'institucionalDrive'
+            ) || ''
+          ).trim(),
+        active: true
       };
 
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', activeStudent.id), { 
-        incidents: arrayUnion(entry) 
-      });
-      
-      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'activity_log'), {
-        userName: user?.firstName || user?.fullName || "Docente",
-        userId: user?.id || "unknown",
-        action: "Bitácora",
-        details: `Cargó incidencia "${text || type}" para ${activeStudent.lastName}`,
-        timestamp: serverTimestamp()
-      });
+      const groupId =
+        editingGroup.isNew
+          ? await createGroup(
+              db,
+              appId,
+              groupData
+            )
+          : editingGroup.id;
 
-      // Definimos la variable limpiamente fuera de cualquier llamada
-     const esAusentismo = type && type.toLowerCase().includes("ausentismo");
+      if (!editingGroup.isNew) {
+        await updateGroup(
+          db,
+          appId,
+          groupId,
+          groupData
+        );
+      }
 
-      if (esAusentismo) {
-        try {
-          console.log("Intentando guardar caso social con appId:", appId, "y db:", db);
-          const socialRef = collection(db, 'artifacts', appId, 'public', 'data', 'social_cases');
-          await addDoc(socialRef, {
-            studentId: activeStudent.id,
-            dni: activeStudent.dni || "",
-            studentName: `${activeStudent.lastName}, ${activeStudent.firstName}`,
-            level: activeStudent.level || "SEDE", 
-            reason: "REPORTE DESDE AULA: Ausentismo detectado.",
-            status: "Pendiente", 
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-            steps: { llamada: { done: false }, continuidad: { sent: false } },
-            history: [{ 
-              date: new Date().toISOString(), 
-              text: `📢 REGISTRO AUTOMÁTICO: Caso abierto por reporte de ausentismo desde el aula.`, 
-              author: user?.fullName || user?.firstName || "Sistema" 
-            }]
-          });
-          console.log("¡Caso social guardado con éxito en Firebase!");
-        } catch (errFirebase) {
-          console.error("ERROR CRÍTICO AL GUARDAR EN SOCIAL_CASES:", errFirebase);
-          alert("Error de Firebase: " + errFirebase.message);
+      const previous = editingGroup.isNew
+        ? []
+        : await getStaffGroupAssignmentsForGroup(
+            db,
+            appId,
+            groupId
+          );
+
+      const activeByRole =
+        previous.filter(
+          item =>
+            item.status !== 'closed' &&
+            !item.validTo
+        );
+
+      for (const role of roleOptions) {
+        const oldAssignment =
+          activeByRole.find(
+            item =>
+              item.roleId === role.id
+          );
+
+        const selectedStaffId =
+          enabledRoles.includes(
+            role.id
+          )
+            ? staffSelections[
+                role.id
+              ] || ''
+            : '';
+
+        if (
+          oldAssignment?.staffId ===
+          selectedStaffId
+        ) {
+          continue;
+        }
+
+        if (oldAssignment) {
+          await closeStaffGroupAssignment(
+            db,
+            appId,
+            oldAssignment.id
+          );
+        }
+
+        if (selectedStaffId) {
+          await createStaffGroupAssignment(
+            db,
+            appId,
+            {
+              staffId:
+                selectedStaffId,
+              groupId,
+              roleId:
+                role.id,
+              turnIds
+            }
+          );
         }
       }
 
-      if (user?.id) {
-        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', user.id), { score: increment(10) });
+      // Si se editó un grupo/taller existente, sincronizar sus nuevos turnos y recalcular jornada en los legajos
+      if (!editingGroup.isNew) {
+        const newDefaultTurnId = turnIds[0] || '';
+        const affectedStudents = students.filter(student => {
+          const current = getCurrentAssignment(student);
+          return getAssignmentPlacements(current).some(p => p.groupId === groupId);
+        });
+
+        for (const student of affectedStudents) {
+          const current = getCurrentAssignment(student);
+          if (!current?.id) continue;
+
+          const currentPlacements = getAssignmentPlacements(current);
+          const updatedPlacements = currentPlacements.map(p => {
+            if (p.groupId !== groupId) return p;
+            const validTurn =
+              turnIds.length === 1
+                ? turnIds[0]
+                : turnIds.includes(p.turnId)
+                ? p.turnId
+                : newDefaultTurnId;
+            return { ...p, turnId: validTurn };
+          });
+
+          const tempTurnsSet = new Set();
+          updatedPlacements.forEach(p => {
+            if (p.groupId === groupId) {
+              if (p.turnId) tempTurnsSet.add(p.turnId);
+            } else {
+              const otherGrp = groups.find(g => g.id === p.groupId);
+              const otherTurns = Array.isArray(otherGrp?.turnIds) ? otherGrp.turnIds : [];
+              const t = otherTurns.length === 1 ? otherTurns[0] : p.turnId || otherTurns[0];
+              if (t) tempTurnsSet.add(t);
+            }
+          });
+
+          const doubleOpt = scheduleTypeOptions.find(s => {
+            const n = normalizeText(s.name);
+            return n.includes('doble') || n.includes('completa');
+          });
+          const simpleOpt =
+            scheduleTypeOptions.find(s => {
+              const n = normalizeText(s.name);
+              return !n.includes('doble') && !n.includes('completa');
+            }) || scheduleTypeOptions[0];
+
+          const nextScheduleType =
+            tempTurnsSet.size > 1
+              ? doubleOpt?.id || 'doble_jornada'
+              : simpleOpt?.id || current.scheduleType || 'jornada_simple';
+
+          await updateDoc(
+            DOC(db, appId, COLLECTIONS.STUDENT_GROUP_ASSIGNMENTS, current.id),
+            {
+              placements: updatedPlacements,
+              turnIds: [...tempTurnsSet],
+              scheduleType: nextScheduleType,
+              updatedAt: serverTimestamp()
+            }
+          );
+        }
       }
 
-      setShowBitacoraModal(null); 
-      setIsWriting(false); 
-      setNewNote("");
-      
-      alert(`✅ Registro guardado en Bitácora${esAusentismo ? " y derivado a Trabajo Social." : "."}`);
-
-    } catch (e) { 
-      alert("Error al guardar: " + e.message); 
-    } finally { 
-      setSavingIncident(false); 
+      setEditingGroup(null);
+      setStaffSelections({});
+    } catch (error) {
+      console.error(error);
+      alert(
+        `No se pudo guardar ${groupLabel}: ${error.message}`
+      );
+    } finally {
+      setUpdatingGroup(false);
     }
   };
-  
-  const handleAddGroupComment = async (e, groupName) => {
-    e.preventDefault();
-    const text = e.target.comment.value;
-    if (!text.trim()) return;
+
+  const saveBitacoraEntry = async (
+    student,
+    type,
+    severity,
+    text
+  ) => {
+    if (!student?.personId) return;
+
+    const cleanText =
+      String(text || type || '')
+        .trim();
+
+    if (!cleanText) return;
+
+    setSavingIncident(true);
+
     try {
-      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'group_mural'), { 
-        groupName, 
-        text, 
-        author: user.firstName, 
-        authorId: user.id, 
-        createdAt: serverTimestamp() 
-      });
+      const entry = {
+        studentId:
+          student.personId,
+        date:
+          new Date().toISOString(),
+        type:
+          type || 'Registro',
+        severity:
+          severity || 'medium',
+        text: cleanText,
+        author:
+          user?.fullName ||
+          user?.firstName ||
+          'Usuario',
+        authorId:
+          user?.id || null,
+        createdAt:
+          serverTimestamp()
+      };
 
-      const userRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', user.id);
-      await updateDoc(userRef, { score: increment(3) });
+      await addDoc(
+        BASE(
+          db,
+          appId,
+          COLLECTIONS.STUDENT_BITACORA
+        ),
+        entry
+      );
 
-      e.target.reset();
-    } catch (err) { alert(err.message); }
+      // El ausentismo queda registrado únicamente en la bitácora.
+      // Ya no se generan automáticamente casos en módulos retirados.
+    } catch (error) {
+      console.error(
+        'Error guardando Bitácora:',
+        error
+      );
+      alert(
+        `No se pudo guardar la bitácora: ${error.message}`
+      );
+      throw error;
+    } finally {
+      setSavingIncident(false);
+    }
   };
 
- return (
-    <div className="flex flex-col h-full bg-slate-100 animate-in fade-in relative overflow-hidden">
-      <div className="bg-white p-4 shadow-sm z-20 sticky top-0 flex flex-col gap-3">
-        <div className="flex justify-between items-center px-2">
-          <div>
-            <h2 className="text-2xl font-black text-violet-900 uppercase italic flex items-center gap-2">
-              <Grid size={24} className="text-orange-500"/> Mis Grupos
-            </h2>
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-8">Vista Institucional</p>
+  const handleQuickIncident = async incident => {
+    const activeStudent =
+      students.find(
+        item =>
+          item.id ===
+          showBitacoraModal?.id
+      ) || showBitacoraModal;
+
+    if (!activeStudent) return;
+
+    try {
+      await saveBitacoraEntry(
+        activeStudent,
+        incident.label,
+        incident.severity,
+        incident.label
+      );
+
+      setNewNote('');
+      setIsWriting(false);
+    } catch {
+      // El error ya fue informado.
+    }
+  };
+
+  const handleSaveWrittenNote = async () => {
+    const cleanText = newNote.trim();
+
+    if (!cleanText) return;
+
+    const activeStudent =
+      students.find(
+        item =>
+          item.id ===
+          showBitacoraModal?.id
+      ) || showBitacoraModal;
+
+    try {
+      await saveBitacoraEntry(
+        activeStudent,
+        'Nota',
+        'medium',
+        cleanText
+      );
+
+      setNewNote('');
+      setIsWriting(false);
+    } catch {
+      // El error ya fue informado.
+    }
+  };
+
+  const handleDeleteBitacora = async entry => {
+    if (!entry?.id) return;
+
+    const confirmed = window.confirm(
+      '¿Querés eliminar este registro de la bitácora?'
+    );
+
+    if (!confirmed) return;
+
+    try {
+      await deleteDoc(
+        DOC(
+          db,
+          appId,
+          COLLECTIONS.STUDENT_BITACORA,
+          entry.id
+        )
+      );
+    } catch (error) {
+      console.error(error);
+      alert(
+        `No se pudo eliminar el registro: ${error.message}`
+      );
+    }
+  };
+
+  const handleStartEditBitacora = entry => {
+    setEditingBitacoraEntry(entry);
+    setEditingBitacoraText(
+      entry.text || ''
+    );
+  };
+
+  const handleSaveEditBitacora = async () => {
+    const cleanText =
+      editingBitacoraText.trim();
+
+    if (
+      !editingBitacoraEntry?.id ||
+      !cleanText
+    ) {
+      return;
+    }
+
+    try {
+      await updateDoc(
+        DOC(
+          db,
+          appId,
+          COLLECTIONS.STUDENT_BITACORA,
+          editingBitacoraEntry.id
+        ),
+        {
+          text: cleanText,
+          updatedAt:
+            serverTimestamp(),
+          editedBy:
+            user?.id || null
+        }
+      );
+
+      setEditingBitacoraEntry(null);
+      setEditingBitacoraText('');
+    } catch (error) {
+      console.error(error);
+      alert(
+        `No se pudo editar el registro: ${error.message}`
+      );
+    }
+  };
+
+  const handleAddGroupComment = async (
+    event,
+    group
+  ) => {
+    event.preventDefault();
+
+    const text = String(
+      event.currentTarget.comment?.value || ''
+    ).trim();
+
+    if (!text) return;
+
+    try {
+      await addDoc(
+        BASE(
+          db,
+          appId,
+          'group_mural'
+        ),
+        {
+          groupId:
+            group.id,
+          groupName:
+            group.name,
+          text,
+          author:
+            user?.fullName ||
+            user?.firstName ||
+            'Usuario',
+          authorId:
+            user?.id || null,
+          createdAt:
+            serverTimestamp()
+        }
+      );
+
+      event.currentTarget.reset();
+    } catch (error) {
+      console.error(error);
+      alert(
+        `No se pudo publicar la novedad: ${error.message}`
+      );
+    }
+  };
+
+  const openFullLegajo = student => {
+    if (
+      typeof onSelectStudent ===
+      'function'
+    ) {
+      onSelectStudent(
+        student.personId ||
+          student.id
+      );
+    }
+
+    if (
+      typeof setActiveTab ===
+      'function'
+    ) {
+      setActiveTab('matricula');
+    }
+
+    setSelectedStudent(null);
+  };
+
+  const printBitacora = (
+    student,
+    entries
+  ) => {
+    const institutionName =
+      institutionConfig?.institutionName ||
+      'Mi Institución';
+
+    const logoUrl =
+      institutionConfig?.logoUrl ||
+      '';
+
+    const address = [
+      institutionConfig?.address,
+      institutionConfig?.city,
+      institutionConfig?.province
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const contact = [
+      institutionConfig?.phone,
+      institutionConfig?.email,
+      institutionConfig?.website
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const sorted =
+      [...(entries || [])].sort(
+        (a, b) =>
+          new Date(b.date || 0) -
+          new Date(a.date || 0)
+      );
+
+    const printWindow = window.open(
+      '',
+      '_blank',
+      'width=1000,height=900'
+    );
+
+    if (!printWindow) {
+      alert(
+        'El navegador bloqueó la ventana de impresión.'
+      );
+      return;
+    }
+
+    const photoHtml = student.photoUrl
+      ? `<img class="photo" src="${escapeHtml(student.photoUrl)}" />`
+      : `<div class="photo initials">${escapeHtml((student.firstName || '?').charAt(0).toUpperCase())}</div>`;
+
+    const entriesHtml =
+      sorted.length === 0
+        ? `<div class="empty">No hay registros en la bitácora.</div>`
+        : sorted
+            .map(entry => {
+              const severityClass =
+                entry.severity ||
+                'medium';
+
+              return `
+                <div class="entry ${escapeHtml(severityClass)}">
+                  <div class="entry-top">
+                    <span class="entry-type">${escapeHtml(entry.type || 'Registro')}</span>
+                    <span class="entry-date">${escapeHtml(formatDateTime(entry.date))}</span>
+                  </div>
+                  <div class="entry-text">${escapeHtml(entry.text || '')}</div>
+                  <div class="entry-author">Registrado por: ${escapeHtml(entry.author || 'Usuario')}</div>
+                </div>
+              `;
+            })
+            .join('');
+
+    printWindow.document.write(`
+      <!doctype html>
+      <html lang="es">
+        <head>
+          <meta charset="UTF-8" />
+          <title>Bitácora Express - ${escapeHtml(student.lastName)}, ${escapeHtml(student.firstName)}</title>
+          <style>
+            @page { size: A4 portrait; margin: 10mm; }
+            * { box-sizing: border-box; }
+            body {
+              margin: 0;
+              font-family: Arial, Helvetica, sans-serif;
+              color: ${brandText};
+              background: #ffffff;
+              -webkit-print-color-adjust: exact;
+              print-color-adjust: exact;
+            }
+            .header {
+              display: flex;
+              justify-content: space-between;
+              gap: 20px;
+              align-items: center;
+              padding: 18px 20px;
+              border-radius: 18px;
+              background: ${brandPrimarySoft};
+              border: 1px solid ${colorWithAlpha(brandPrimary, 0.28)};
+              margin-bottom: 18px;
+            }
+            .brand {
+              font-size: 9px;
+              font-weight: 900;
+              text-transform: uppercase;
+              letter-spacing: 1.6px;
+              color: ${brandPrimary};
+              margin-bottom: 7px;
+            }
+            .student-name {
+              margin: 0;
+              font-size: 22px;
+              font-weight: 900;
+              text-transform: uppercase;
+            }
+            .student-meta {
+              margin-top: 8px;
+              font-size: 10px;
+              font-weight: 700;
+              color: #64748b;
+              line-height: 1.6;
+            }
+            .photo {
+              width: 78px;
+              height: 78px;
+              border-radius: 18px;
+              object-fit: cover;
+              border: 3px solid #ffffff;
+              box-shadow: 0 4px 16px rgba(15, 23, 42, .12);
+              flex: 0 0 auto;
+            }
+            .initials {
+              display: flex;
+              align-items: center;
+              justify-content: center;
+              background: ${brandPrimarySoft};
+              color: ${brandPrimary};
+              font-size: 28px;
+              font-weight: 900;
+            }
+            .title {
+              font-size: 13px;
+              font-weight: 900;
+              text-transform: uppercase;
+              letter-spacing: 1px;
+              margin: 20px 0 10px;
+              color: ${brandSecondary};
+            }
+            .entry {
+              border: 1px solid #e2e8f0;
+              border-left: 6px solid #cbd5e1;
+              border-radius: 14px;
+              padding: 12px 14px;
+              margin-bottom: 10px;
+              page-break-inside: avoid;
+              background: #f8fafc;
+            }
+            .entry.positive {
+              border-left-color: #10b981;
+              background: #ecfdf5;
+            }
+            .entry.medium {
+              border-left-color: #f59e0b;
+              background: #fffbeb;
+            }
+            .entry.high {
+              border-left-color: #ef4444;
+              background: #fef2f2;
+            }
+            .entry-top {
+              display: flex;
+              justify-content: space-between;
+              gap: 15px;
+              margin-bottom: 8px;
+            }
+            .entry-type {
+              font-size: 9px;
+              font-weight: 900;
+              text-transform: uppercase;
+              letter-spacing: .8px;
+            }
+            .entry-date {
+              font-size: 9px;
+              font-weight: 700;
+              color: #64748b;
+              white-space: nowrap;
+            }
+            .entry-text {
+              font-size: 12px;
+              line-height: 1.5;
+              font-weight: 700;
+            }
+            .entry-author {
+              margin-top: 8px;
+              padding-top: 7px;
+              border-top: 1px solid rgba(148, 163, 184, .25);
+              font-size: 8px;
+              color: #64748b;
+              font-weight: 800;
+              text-transform: uppercase;
+            }
+            .empty {
+              padding: 25px;
+              text-align: center;
+              border: 1px dashed #cbd5e1;
+              border-radius: 14px;
+              color: #94a3b8;
+              font-size: 11px;
+              font-style: italic;
+            }
+            .footer {
+              margin-top: 24px;
+              padding-top: 10px;
+              border-top: 1px dashed #cbd5e1;
+              font-size: 8px;
+              color: #94a3b8;
+              text-align: center;
+              line-height: 1.6;
+            }
+          </style>
+        </head>
+        <body>
+          <div class="header">
+            <div>
+              <div class="brand">${escapeHtml(institutionName)} · Bitácora Express</div>
+              <h1 class="student-name">${escapeHtml(student.lastName || '')}, ${escapeHtml(student.firstName || '')}</h1>
+              <div class="student-meta">
+                DNI: ${escapeHtml(student.dni || '-')}
+                · Edad: ${escapeHtml(calculateAge(student.birthDate) ?? '-')}
+                · Nacimiento: ${escapeHtml(formatDate(student.birthDate) || '-')}
+                ${address ? `<br />${escapeHtml(address)}` : ''}
+                ${contact ? `<br />${escapeHtml(contact)}` : ''}
+              </div>
+            </div>
+            ${photoHtml}
           </div>
 
-          {/* CONTENEDOR DE BOTONES SUPERIOR DERECHA */}
-          <div className="flex items-center gap-2">
-         {isManagement && (
-  <button 
-    onClick={exportGroupsToExcel}
-    title="Descargar Excel"
-    className="bg-emerald-100 text-emerald-700 p-2.5 rounded-xl hover:bg-emerald-200 transition shadow-sm flex items-center justify-center gap-1.5 px-3 font-black text-xs uppercase cursor-pointer"
-  >
-    <Download size={20}/>
-    <span>Excel</span>
-  </button>
-)}
+          <div class="title">Registros</div>
+          ${entriesHtml}
 
-            <button 
-              onClick={() => { setGroupsToPrint(gruposFinales); setShowPrintOptions(true); }} 
-              className="bg-violet-100 text-violet-700 p-2.5 rounded-xl hover:bg-violet-200 transition shadow-sm cursor-pointer"
+          <div class="footer">
+            ${escapeHtml(institutionName)}
+            ${address ? ` · ${escapeHtml(address)}` : ''}
+            ${contact ? ` · ${escapeHtml(contact)}` : ''}
+            <br />Generado el ${escapeHtml(new Date().toLocaleDateString('es-AR'))}
+          </div>
+
+          <script>
+            window.addEventListener('load', function() {
+              setTimeout(function() { window.print(); }, 300);
+            });
+          </script>
+        </body>
+      </html>
+    `);
+
+    printWindow.document.close();
+  };
+
+  const printGroups = groupsList => {
+    const safeGroups = Array.isArray(groupsList) ? groupsList : [];
+    const title =
+      institutionMode === 'day_center'
+        ? 'Listado de talleres y concurrentes'
+        : institutionMode === 'clinic'
+        ? 'Organización de espacios y pacientes'
+        : 'Listado de grupos y estudiantes';
+
+    const personPluralLabel =
+      personLabelPlural.charAt(0).toUpperCase() +
+      personLabelPlural.slice(1);
+
+    const institutionName =
+      institutionConfig?.institutionShortName ||
+      institutionConfig?.institutionName ||
+      'Mi Institución';
+    const logoUrl = institutionConfig?.logoUrl || '';
+    const institutionAddress = [
+      institutionConfig?.address,
+      institutionConfig?.city,
+      institutionConfig?.province
+    ].filter(Boolean).join(' · ');
+    const institutionContact = [
+      institutionConfig?.phone,
+      institutionConfig?.email,
+      institutionConfig?.website
+    ].filter(Boolean).join(' · ');
+    const printedAt = new Date().toLocaleString('es-AR', {
+      dateStyle: 'short',
+      timeStyle: 'short'
+    });
+
+    const institutionHeader = `
+      <div class="institution-header">
+        ${logoUrl ? `<img src="${escapeHtml(logoUrl)}" class="institution-logo" alt="Logo institucional" />` : ''}
+        <div class="institution-info">
+          <div class="institution-name">${escapeHtml(institutionName)}</div>
+          ${institutionAddress ? `<div class="institution-meta">${escapeHtml(institutionAddress)}</div>` : ''}
+          ${institutionContact ? `<div class="institution-meta">${escapeHtml(institutionContact)}</div>` : ''}
+          <div class="institution-printed">Impreso el ${escapeHtml(printedAt)}</div>
+        </div>
+      </div>
+    `;
+
+    const printWindow = window.open(
+      '',
+      '_blank',
+      'width=1200,height=900'
+    );
+
+    if (!printWindow) {
+      alert('El navegador bloqueó la ventana de impresión.');
+      return;
+    }
+
+    // Cada columna se genera solamente cuando fue seleccionada en las opciones.
+    const columnDefinitions = [
+      {
+        key: 'photo',
+        label: 'Foto',
+        render: person => person.photoUrl
+          ? `<img src="${escapeHtml(person.photoUrl)}" class="person-photo" alt="Foto de ${escapeHtml(person.firstName || '')}" />`
+          : `<div class="person-photo initials">${escapeHtml((person.firstName || '?').charAt(0).toUpperCase())}</div>`
+      },
+      {
+        key: 'fullName',
+        label: 'Nombre y apellido',
+        render: person => `<strong>${escapeHtml([person.lastName, person.firstName].filter(Boolean).join(', ') || person.fullName || '-')}</strong>`
+      },
+      {
+        key: 'dni',
+        label: 'DNI',
+        render: person => escapeHtml(person.dni || '-')
+      },
+      {
+        key: 'age',
+        label: 'Edad',
+        render: person => {
+          const age = calculateAge(person.birthDate);
+          return escapeHtml(age != null && age >= 0 ? `${age} años` : '-');
+        }
+      },
+      {
+        key: 'birthDate',
+        label: 'Fecha de nacimiento',
+        render: person => escapeHtml(formatDate(person.birthDate) || '-')
+      },
+      {
+        key: 'level',
+        label: 'Nivel / trayectoria',
+        render: person => escapeHtml(person.level || person.levelName || '-')
+      },
+      {
+        key: 'healthInsurance',
+        label: 'Obra social',
+        render: person => escapeHtml(person.healthInsurance || '-')
+      },
+      {
+        key: 'address',
+        label: 'Domicilio',
+        render: person => escapeHtml([person.address, person.city].filter(Boolean).join(' · ') || '-')
+      },
+      {
+        key: 'phoneEmail',
+        label: 'Teléfono / correo',
+        render: person => escapeHtml([person.phone, person.email].filter(Boolean).join(' · ') || '-')
+      },
+      {
+        key: 'familyContacts',
+        label: 'Referentes familiares',
+        render: person => {
+          const details = [];
+          if (person.motherName || person.motherContact) {
+            details.push(`Madre: ${[person.motherName, person.motherContact].filter(Boolean).join(' · ') || '-'}`);
+          }
+          if (person.fatherName || person.fatherContact) {
+            details.push(`Padre: ${[person.fatherName, person.fatherContact].filter(Boolean).join(' · ') || '-'}`);
+          }
+          return details.length
+            ? details.map(item => escapeHtml(item)).join('<br />')
+            : '-';
+        }
+      },
+      {
+        key: 'emergencyContact',
+        label: 'Contacto de emergencia',
+        render: person => escapeHtml(person.emergencyContact || '-')
+      },
+      {
+        key: 'cud',
+        label: 'CUD',
+        render: person => {
+          const number = person.cudNumber || '';
+          const expiration = person.cudExpiration ? formatDate(person.cudExpiration) : '';
+          const value = [number ? `N.º ${number}` : '', expiration ? `Vence: ${expiration}` : ''].filter(Boolean).join(' · ');
+          return escapeHtml(value || '-');
+        }
+      }
+    ];
+
+    const selectedColumns = columnDefinitions.filter(column => printFields?.[column.key]);
+
+    if (printMode !== 'staff' && selectedColumns.length === 0) {
+      alert('Seleccioná al menos un dato para incluir en el listado.');
+      return;
+    }
+
+    const columnHeaders = selectedColumns
+      .map(column => `<th>${escapeHtml(column.label)}</th>`)
+      .join('');
+
+    const pages = safeGroups
+      .map(group => {
+        const groupStudents = Array.isArray(group.students) ? group.students : [];
+        const team = group.staffByRole
+          ?.map(item => `${item.roleName}: ${item.name}`)
+          .join(' · ') || 'Sin personal asignado';
+
+        const peopleRows = [...groupStudents]
+          .sort((a, b) => (a.lastName || '').localeCompare(b.lastName || '', 'es'))
+          .map((person, index) => {
+            const cells = selectedColumns
+              .map(column => {
+                const className = column.key === 'photo' ? ' class="center photo-cell"' : '';
+                return `<td${className}>${column.render(person)}</td>`;
+              })
+              .join('');
+
+            return `
+              <tr>
+                <td class="center row-number">${index + 1}</td>
+                ${cells}
+              </tr>
+            `;
+          })
+          .join('');
+
+        return `
+          <section class="group-page">
+            ${institutionHeader}
+            <div class="group-header">
+              <div class="group-heading">
+                <div class="eyebrow">${escapeHtml(groupLabelPlural)}</div>
+                <h2>${escapeHtml(group.name || '')}</h2>
+                <div class="meta">
+                  ${group.turnLabels?.length ? escapeHtml(group.turnLabels.join(' · ')) : ''}
+                  ${group.levelId && institutionMode === 'school' ? ` · ${escapeHtml(group.levelId)}` : ''}
+                  ${group.sectionId && institutionMode === 'school' ? ` · ${escapeHtml(group.sectionId)}` : ''}
+                  ${group.classroom ? ` · ${escapeHtml(group.classroom)}` : ''}
+                </div>
+              </div>
+              <div class="count">
+                <strong>${groupStudents.length}</strong>
+                <span>${escapeHtml(personPluralLabel)}</span>
+              </div>
+            </div>
+
+            <div class="team"><strong>Equipo:</strong> ${escapeHtml(team)}</div>
+
+            <table>
+              <thead>
+                <tr>
+                  <th class="row-number">#</th>
+                  ${columnHeaders}
+                </tr>
+              </thead>
+              <tbody>
+                ${peopleRows || `<tr><td colspan="${selectedColumns.length + 1}" class="empty">Sin ${escapeHtml(personLabelPlural)} asignados.</td></tr>`}
+              </tbody>
+            </table>
+          </section>
+        `;
+      })
+      .join('');
+
+    const staffRows = safeGroups
+      .map(group => {
+        const team = group.staffByRole
+          ?.map(item => `${item.roleName}: ${item.name}`)
+          .join(' · ') || '-';
+
+        return `
+          <tr>
+            <td><strong>${escapeHtml(group.name || '-')}</strong></td>
+            <td>${escapeHtml(team)}</td>
+            <td>${escapeHtml(group.turnLabels?.join(' · ') || '-')}</td>
+            <td>${escapeHtml(group.classroom || '-')}</td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    const content = printMode === 'staff'
+      ? `
+          ${institutionHeader}
+          <h1>${escapeHtml(title)}</h1>
+          <table>
+            <thead>
+              <tr>
+                <th>${escapeHtml(groupLabel)}</th>
+                <th>Equipo</th>
+                <th>Turnos</th>
+                <th>Espacio</th>
+              </tr>
+            </thead>
+            <tbody>${staffRows || `<tr><td colspan="4" class="empty">No hay equipos asignados.</td></tr>`}</tbody>
+          </table>
+        `
+      : pages;
+
+    printWindow.document.write(`
+      <!doctype html>
+      <html lang="es">
+        <head>
+          <meta charset="UTF-8" />
+          <title>${escapeHtml(title)}</title>
+          <style>
+            @page { size: A4 landscape; margin: 8mm; }
+            * { box-sizing: border-box; }
+            body { font-family: Arial, Helvetica, sans-serif; margin: 0; color: ${brandText}; background: #ffffff; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+            .institution-header { display: flex; align-items: center; gap: 12px; padding: 9px 12px; margin-bottom: 10px; border: 1px solid ${colorWithAlpha(brandPrimary, 0.25)}; border-radius: 12px; background: linear-gradient(135deg, ${brandPrimarySoft}, ${brandSecondarySoft}); }
+            .institution-logo { width: 50px; height: 44px; object-fit: contain; flex: 0 0 auto; padding: 3px; border-radius: 7px; background: #ffffff; }
+            .institution-info { min-width: 0; flex: 1; }
+            .institution-name { color: ${brandPrimary}; font-size: 12px; font-weight: 900; text-transform: uppercase; letter-spacing: .04em; }
+            .institution-meta { margin-top: 2px; color: ${brandText}; font-size: 7.5px; line-height: 1.3; overflow-wrap: anywhere; }
+            .institution-printed { margin-top: 3px; color: ${brandText}; opacity: .65; font-size: 7px; font-weight: 700; }
+            h1 { font-size: 20px; margin: 0 0 12px; color: ${brandPrimary}; text-transform: uppercase; }
+            .group-page { page-break-after: always; break-after: page; }
+            .group-page:last-child { page-break-after: auto; break-after: auto; }
+            .group-header { display: flex; justify-content: space-between; gap: 16px; align-items: center; border: 1px solid ${colorWithAlpha(brandPrimary, 0.28)}; background: linear-gradient(135deg, ${brandPrimarySoft}, ${brandSecondarySoft}); border-radius: 16px; padding: 14px 16px; margin-bottom: 10px; }
+            .group-heading { min-width: 0; flex: 1; }
+            .eyebrow { font-size: 8px; font-weight: 900; text-transform: uppercase; letter-spacing: 1.4px; color: ${brandPrimary}; margin-bottom: 4px; }
+            h2 { margin: 0; font-size: 18px; text-transform: uppercase; color: ${brandText}; overflow-wrap: anywhere; }
+            .meta { margin-top: 4px; color: ${colorWithAlpha(brandText, 0.72)}; font-size: 9px; font-weight: 700; overflow-wrap: anywhere; }
+            .count { min-width: 100px; max-width: 135px; min-height: 62px; height: auto; padding: 8px 12px; flex: 0 0 auto; border-radius: 16px; background: #ffffff; border: 1px solid ${colorWithAlpha(brandPrimary, 0.25)}; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: ${brandPrimary}; }
+            .count strong { font-size: 20px; line-height: 1.1; font-weight: 900; }
+            .count span { display: block; max-width: 110px; margin-top: 3px; font-size: 7px; line-height: 1.15; text-transform: uppercase; letter-spacing: .45px; color: ${colorWithAlpha(brandText, 0.65)}; white-space: normal; overflow-wrap: anywhere; word-break: normal; text-align: center; }
+            .team { margin-bottom: 10px; padding: 8px 10px; border: 1px solid ${colorWithAlpha(brandSecondary, 0.24)}; border-radius: 10px; background: ${brandBackground}; color: ${brandText}; font-size: 9px; line-height: 1.4; overflow-wrap: anywhere; }
+            table { width: 100%; border-collapse: collapse; table-layout: auto; font-size: 8.5px; }
+            th { background: ${brandPrimary}; color: #ffffff; text-transform: uppercase; padding: 7px 6px; text-align: left; font-size: 7px; line-height: 1.2; }
+            td { border: 1px solid ${colorWithAlpha(brandPrimary, 0.18)}; padding: 6px; vertical-align: middle; line-height: 1.35; overflow-wrap: anywhere; word-break: break-word; }
+            .center { text-align: center; }
+            .row-number { width: 28px; text-align: center; }
+            .photo-cell { width: 52px; }
+            .person-photo { width: 34px; height: 34px; object-fit: cover; border-radius: 8px; display: block; margin: 0 auto; }
+            .initials { background: ${brandPrimarySoft}; color: ${brandPrimary}; font-weight: 900; display: flex; align-items: center; justify-content: center; }
+            .empty { text-align: center; color: ${colorWithAlpha(brandText, 0.55)}; padding: 16px; font-style: italic; }
+            @media print { .group-page { page-break-after: always; } .group-page:last-child { page-break-after: auto; } }
+          </style>
+        </head>
+        <body>
+          ${content}
+          <script>
+            window.addEventListener('load', function() {
+              setTimeout(function() { window.print(); }, 400);
+            });
+          </script>
+        </body>
+      </html>
+    `);
+
+    printWindow.document.close();
+  };
+  const currentBitacoraStudent =
+    students.find(
+      item =>
+        item.id ===
+        showBitacoraModal?.id
+    ) ||
+    showBitacoraModal;
+
+  const currentBitacoraEntries =
+    bitacoraEntries.filter(
+      entry =>
+        entry.studentId ===
+        currentBitacoraStudent?.personId
+    );
+
+  const detailGroups = selectedGroupDetails
+    ? assignedGroupsForStudent
+    : [];
+
+  const groupMessagesForSelected =
+    selectedGroupDetails
+      ? (
+          groupMessages[
+            selectedGroupDetails.id
+          ] ||
+          groupMessages[
+            selectedGroupDetails.name
+          ] ||
+          []
+        )
+      : [];
+
+  const sortedGroupMessages =
+    [...groupMessagesForSelected].sort(
+      (a, b) => {
+        const aDate =
+          a.createdAt?.seconds
+            ? a.createdAt.seconds * 1000
+            : new Date(
+                a.createdAt || 0
+              ).getTime();
+        const bDate =
+          b.createdAt?.seconds
+            ? b.createdAt.seconds * 1000
+            : new Date(
+                b.createdAt || 0
+              ).getTime();
+
+        return aDate - bDate;
+      }
+    );
+
+  return (
+    <div
+      className="flex flex-col h-full animate-in fade-in relative overflow-hidden"
+      style={{ backgroundColor: brandBackground, color: brandText }}
+    >
+
+      {/* ==========================================
+          CABECERA
+      =========================================== */}
+
+      <div className="bg-white p-4 shadow-sm z-20 shrink-0">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 px-1">
+
+          <div>
+            <div className="flex items-center gap-2">
+              <div
+                className="w-10 h-10 rounded-2xl flex items-center justify-center"
+                style={{ backgroundColor: brandPrimarySoft, color: brandPrimary }}
+              >
+                <Grid size={20} />
+              </div>
+
+              <div>
+                <h2 className="text-2xl font-black uppercase italic leading-none" style={{ color: brandPrimary }}>
+                  Organización
+                </h2>
+
+                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1">
+                  {institutionMode === 'day_center'
+                    ? 'Talleres y participación institucional'
+                    : institutionMode === 'clinic'
+                    ? 'Espacios y equipos de atención'
+                    : 'Grupos y organización institucional'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {isManagement && (
+              <button
+                type="button"
+                onClick={openCreateGroup}
+                className="text-white px-4 py-2.5 rounded-xl hover:brightness-95 transition shadow-sm flex items-center gap-2 font-black text-xs"
+                style={{ backgroundColor: brandPrimary }}
+              >
+                <Plus size={16} />
+                Nuevo {institutionMode === 'day_center' ? 'taller' : 'grupo'}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setGroupsToPrint(
+                  gruposFinales
+                );
+                setPrintMode('students');
+                setShowPrintOptions(
+                  true
+                );
+              }}
+              className="p-2.5 rounded-xl transition shadow-sm hover:brightness-95"
+              style={{ backgroundColor: brandPrimarySoft, color: brandPrimary }}
               title="Imprimir"
             >
-              <Printer size={24}/>
+              <Printer size={22} />
             </button>
           </div>
         </div>
 
-        <div className="flex flex-col md:flex-row gap-2 mx-2">
-          <div className="flex bg-gray-100 p-1 rounded-2xl flex-1">
-            <button onClick={() => setTurn('morning')} className={`flex-1 py-2 rounded-xl text-[10px] font-black uppercase transition-all ${turn === 'morning' ? 'bg-white text-orange-500 shadow-sm' : 'text-gray-400'}`}>☀️ MAÑANA</button>
-            <button onClick={() => setTurn('afternoon')} className={`flex-1 py-2 rounded-xl text-[10px] font-black uppercase transition-all ${turn === 'afternoon' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-400'}`}>🌙 TARDE</button>
+        <div className="mt-4 flex flex-col lg:flex-row gap-3">
+
+          <div className="relative flex-1">
+            <Search
+              size={16}
+              className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+            />
+
+            <input
+              value={searchTerm}
+              onChange={event =>
+                setSearchTerm(
+                  event.target.value
+                )
+              }
+              placeholder={`Buscar ${groupLabelPlural}...`}
+              className="w-full pl-10 pr-4 py-3 rounded-xl bg-white border outline-none text-sm font-semibold"
+              style={{ borderColor: colorWithAlpha(brandPrimary, 0.25), color: brandText, '--tw-ring-color': colorWithAlpha(brandPrimary, 0.25) }}
+            />
           </div>
 
-          <div className="flex bg-gray-200 p-1 rounded-2xl">
-            <button onClick={() => setViewMode('Sede')} className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase transition-all ${viewMode === 'Sede' ? 'bg-white text-violet-700 shadow-sm' : 'text-gray-500'}`}>Sede</button>
-            <button onClick={() => setViewMode('Inclusión')} className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase transition-all ${viewMode === 'Inclusión' ? 'bg-white text-violet-700 shadow-sm' : 'text-gray-500'}`}>Inclusión</button>
-          </div>
+          {turnOptions.length > 0 && (
+            <div
+              className="flex items-center gap-1 p-1 rounded-2xl overflow-x-auto no-scrollbar"
+              style={{ backgroundColor: colorWithAlpha(brandPrimary, 0.07) }}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedTurnId(
+                    'all'
+                  )
+                }
+                className={`px-3 py-2 rounded-xl text-[10px] font-black uppercase whitespace-nowrap ${
+                  selectedTurnId ===
+                  'all'
+                    ? 'bg-white shadow-sm'
+                    : 'text-slate-400'
+                }`}
+              >
+                Todos
+              </button>
+
+              {turnOptions.map(
+                turnOption => (
+                  <button
+                    type="button"
+                    key={turnOption.id}
+                    onClick={() =>
+                      setSelectedTurnId(
+                        turnOption.id
+                      )
+                    }
+                    className={`px-3 py-2 rounded-xl text-[10px] font-black uppercase whitespace-nowrap ${
+                      selectedTurnId ===
+                      turnOption.id
+                        ? 'bg-white shadow-sm'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {turnOption.name}
+                  </button>
+                )
+              )}
+            </div>
+          )}
         </div>
       </div>
-      
-      <div className="flex-1 relative flex items-start overflow-hidden">
-        <button 
-          onClick={() => scroll('left')}
-          className="absolute left-4 top-1/2 -translate-y-1/2 z-20 bg-white text-violet-600 p-4 rounded-full shadow-2xl border border-slate-100 hover:scale-110 active:scale-95 transition-all hidden lg:flex"
-        >
-          <ChevronLeft size={32} strokeWidth={3} />
-        </button>
 
-        <div 
-          ref={scrollRef} 
-          className="h-full w-full overflow-x-auto flex gap-6 p-6 scroll-smooth no-scrollbar items-start"
-          style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
-        >
-          {gruposFinales.map((g) => (
-            <div key={g.name} className="flex flex-col min-w-[340px] bg-white rounded-[40px] border border-slate-200 shadow-sm overflow-hidden h-fit mb-10">
-              <div className={`p-6 border-b-4 relative ${turn === 'morning' ? 'border-orange-400 bg-orange-50/50' : 'border-indigo-400 bg-indigo-50/50'}`}>
-                <div className="absolute top-4 right-4 flex gap-1">
-                  <button onClick={() => { setGroupsToPrint([g]); setShowPrintOptions(true); }} className="p-2 bg-white/80 hover:bg-white rounded-full text-violet-600 shadow-sm transition"><Printer size={14}/></button>
+      {/* ==========================================
+          LISTADO COMPACTO DE GRUPOS / TALLERES
+      =========================================== */}
+
+      <div className="flex-1 min-h-0 overflow-y-auto" style={{ backgroundColor: brandBackground }}>
+        <div className="mx-auto max-w-[1800px] p-3 sm:p-4 md:p-5">
+          {gruposFinales.length === 0 ? (
+            <div className="flex min-h-[340px] items-center justify-center">
+              <div className="w-full max-w-xl rounded-3xl border border-slate-200 bg-white p-8 text-center shadow-sm sm:p-10">
+                <div
+                  className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl"
+                  style={{ backgroundColor: brandPrimarySoft, color: brandPrimary }}
+                >
+                  <UsersRound size={30} />
+                </div>
+                <p className="text-[10px] font-black uppercase tracking-[0.18em]" style={{ color: brandPrimary }}>Organización institucional</p>
+                <h3 className="mt-2 text-xl font-black text-slate-900 sm:text-2xl">Todavía no hay {groupLabelPlural}</h3>
+                <p className="mx-auto mt-3 max-w-md text-sm leading-relaxed text-slate-500">Creá la estructura de la institución y después asigná a las personas desde sus legajos.</p>
+                {isManagement && (
                   <button
-  onClick={(e) => {
-    e.stopPropagation();
-    if (g.driveLink) {
-      window.open(g.driveLink, '_blank', 'noopener,noreferrer');
-    } else {
-      alert("Este grupo todavía no tiene una carpeta de Drive asignada.");
-    }
-  }}
-  title="Abrir carpeta de Drive del grupo"
-  className="p-2 bg-blue-100 text-blue-700 rounded-full shadow-sm hover:bg-blue-200 hover:scale-110 transition"
->
-  <FileText size={16}/>
-</button>
-                  {isManagement && <button onClick={()=>setEditingGroup(g)} className="p-2 bg-white/80 hover:bg-white rounded-full text-slate-400 shadow-sm transition"><Edit3 size={14}/></button>}
-                </div>
-                
-                <h3 className="font-black text-slate-800 text-xl leading-tight pr-16 uppercase">{g.name}</h3>
-                
-                <div className="flex flex-col gap-2 mt-3">
-                  <div className="flex flex-wrap gap-2">
-                    <span className="bg-white text-violet-700 px-2 py-1 rounded-lg text-[9px] font-black uppercase shadow-sm border border-violet-100">
-                      {g.students.length} {viewMode === 'Sede' ? 'Alumnxs' : 'Integradxs'}
-                    </span>
-                    {g.classroom && (
-                      <span className="bg-white text-orange-700 px-2 py-1 rounded-lg text-[9px] font-black border border-orange-100 uppercase">
-                        {viewMode === 'Sede' ? `Aula ${g.classroom}` : `Grado: ${g.classroom}`}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap gap-1 bg-slate-100/60 p-1.5 rounded-xl border border-slate-200/40">
-                    {g.stats?.varones > 0 && <span className="text-[9px] font-bold text-slate-500 bg-white px-1.5 py-0.5 rounded-md">👦 {g.stats.varones}V</span>}
-                    {g.stats?.mujeres > 0 && <span className="text-[9px] font-bold text-slate-500 bg-white px-1.5 py-0.5 rounded-md">👧 {g.stats.mujeres}M</span>}
-                    {g.stats?.conDI > 0 && <span className="text-[9px] font-black text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded-md border border-amber-100">DI: {g.stats.conDI}</span>}
-                    {g.stats?.conTEA > 0 && <span className="text-[9px] font-black text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded-md border border-blue-100">TES: {g.stats.conTEA}</span>}
-                  </div>
-                </div>
-
-                <div className="mt-4 pt-3 border-t border-slate-200/50 space-y-1">
-                  <p className="text-[10px] font-bold text-slate-400 uppercase flex items-center gap-1">
-                    {viewMode === 'Sede' ? 'DOC:' : 'DAI:'} <span className="text-slate-700 font-black">{g.teacher || 'Sin asignar'}</span>
-                  </p>
-                  <p className="text-[10px] font-bold text-slate-400 uppercase flex items-center gap-1">
-                    {viewMode === 'Sede' ? 'AUX:' : 'ESCUELA:'} <span className="text-slate-700 font-black">{g.aux || 'S/D'}</span>
-                  </p>
-                </div>
-              </div>
-
-              <div className="p-4 bg-slate-50/30 space-y-2 h-fit">
-                {g.students.sort((a,b)=>a.lastName.localeCompare(b.lastName)).map(s => (
-                  <div key={s.id} onClick={() => setSelectedStudent(s)} className="bg-white p-3 rounded-[24px] shadow-sm flex items-center justify-between cursor-pointer border-2 border-transparent hover:border-violet-200 transition-all group/item">
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <div className="w-11 h-11 rounded-2xl bg-slate-100 flex items-center justify-center font-black text-slate-400 border border-slate-200 text-sm overflow-hidden shadow-inner shrink-0">
-                        {s.photoUrl ? (
-                          <img src={s.photoUrl} className="w-full h-full object-cover group-hover/item:scale-110 transition-transform"/>
-                        ) : (
-                          <span>{s.firstName[0]}</span>
-                        )}
-                      </div>
-                      <div className="flex flex-col min-w-0">
-                        <span className="font-bold text-xs text-slate-700 uppercase tracking-tight truncate">{s.lastName}, {s.firstName}</span>
-                        {s.birthDate && (
-                          <span className="text-[10px] font-black text-violet-600 uppercase tracking-wider mt-0.5 bg-violet-50 px-1.5 py-0.5 rounded-md w-fit">
-                            {calculateAge(s.birthDate)} años
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <button onClick={(e) => {e.stopPropagation(); setShowBitacoraModal(s); setIsWriting(false);}} className="w-9 h-9 bg-violet-50 text-violet-500 rounded-full flex items-center justify-center hover:bg-violet-600 hover:text-white transition-all shadow-sm shrink-0 ml-2">⚡</button>
-                  </div>
-                ))}
+                    type="button"
+                    onClick={openCreateGroup}
+                    className="mt-6 inline-flex items-center gap-2 rounded-xl px-5 py-3 text-xs font-black text-white shadow-sm transition hover:brightness-95"
+                    style={{ backgroundColor: brandPrimary }}
+                  >
+                    <Plus size={16} />
+                    Crear primer {institutionMode === 'day_center' ? 'taller' : 'grupo'}
+                  </button>
+                )}
               </div>
             </div>
-          ))}
-        </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+              {gruposFinales.map(group => {
+                const personCount = group.students.length;
+                const assignedStaff = group.staffByRole?.filter(
+                  item => item.name && item.name !== 'Sin asignar'
+                ) || [];
+                const teamCount = assignedStaff.length;
+                const details = [
+                  institutionMode === 'school' ? group.levelId : '',
+                  institutionMode === 'school' ? group.sectionId : '',
+                  group.classroom
+                ].filter(Boolean).join(' · ');
+                const teamSummary = assignedStaff
+                  .map(item => `${item.roleName}: ${item.name}`)
+                  .join(' · ');
 
-        <button 
-          onClick={() => scroll('right')}
-          className="absolute right-4 top-1/2 -translate-y-1/2 z-20 bg-white text-violet-600 p-4 rounded-full shadow-2xl border border-slate-100 hover:scale-110 active:scale-95 transition-all hidden lg:flex"
-        >
-          <ChevronRight size={32} strokeWidth={3} />
-        </button>
+                return (
+                  <article
+                    key={group.id}
+                    className="group min-w-0 overflow-hidden rounded-2xl border bg-white shadow-sm transition duration-150 hover:-translate-y-0.5 hover:shadow-md"
+                    style={{ borderColor: colorWithAlpha(brandPrimary, 0.24) }}
+                  >
+                    <div className="p-3 sm:p-3.5">
+                      <div className="flex items-start gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedGroupDetails(group)}
+                          className="flex min-w-0 flex-1 items-start gap-2.5 rounded-xl text-left focus:outline-none focus:ring-2 focus:ring-offset-2"
+                          style={{ '--tw-ring-color': colorWithAlpha(brandPrimary, 0.38) }}
+                          aria-label={`Ver detalle de ${group.name}`}
+                        >
+                          <span
+                            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                            style={{ backgroundColor: brandPrimarySoft, color: brandPrimary }}
+                          >
+                            <UsersRound size={19} />
+                          </span>
+                          <span className="min-w-0 flex-1 pt-0.5">
+                            <span className="block truncate text-sm font-black sm:text-base" style={{ color: brandText }}>{group.name}</span>
+                            <span className="mt-1 flex flex-wrap gap-1">
+                              {(group.turnLabels || []).map(label => (
+                                <span
+                                  key={label}
+                                  className="inline-flex rounded-full border px-2 py-0.5 text-[9px] font-extrabold uppercase tracking-wide"
+                                  style={{ borderColor: colorWithAlpha(brandSecondary, 0.28), backgroundColor: brandSecondarySoft, color: brandSecondary }}
+                                >
+                                  {label}
+                                </span>
+                              ))}
+                              {institutionMode === 'school' && group.scheduleType && (
+                                <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide text-slate-500">
+                                  {getScheduleTypeLabel(group.scheduleType)}
+                                </span>
+                              )}
+                            </span>
+                          </span>
+                          <ChevronRight size={16} className="mt-2 shrink-0 transition group-hover:translate-x-0.5" style={{ color: brandSecondary }} />
+                        </button>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setGroupsToPrint([group]);
+                              setPrintMode('students');
+                              setShowPrintOptions(true);
+                            }}
+                            className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                            title={`Imprimir ${groupLabel}`}
+                            aria-label={`Imprimir ${group.name}`}
+                          >
+                            <Printer size={15} />
+                          </button>
+                          {isManagement && (
+                            <button
+                              type="button"
+                              onClick={() => openEditGroup(group)}
+                              className="rounded-lg p-2 transition hover:brightness-95"
+                              style={{ backgroundColor: brandSecondarySoft, color: brandSecondary }}
+                              title={`Editar ${groupLabel}`}
+                              aria-label={`Editar ${group.name}`}
+                            >
+                              <Edit3 size={15} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {details && (
+                        <p className="ml-[50px] mt-1 truncate text-[10px] font-semibold text-slate-400" title={details}>
+                          {details}
+                        </p>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => setSelectedGroupDetails(group)}
+                        className="mt-3 flex w-full items-center gap-3 rounded-xl border px-3 py-2 text-left transition hover:brightness-[0.98] focus:outline-none focus:ring-2"
+                        style={{ backgroundColor: colorWithAlpha(brandPrimary, 0.045), borderColor: colorWithAlpha(brandPrimary, 0.14), '--tw-ring-color': colorWithAlpha(brandPrimary, 0.28) }}
+                        aria-label={`Abrir ${groupLabel} ${group.name}`}
+                      >
+                        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-bold text-slate-600">
+                          <Users size={14} className="shrink-0 text-slate-400" />
+                          <span className="font-black" style={{ color: brandPrimary }}>{personCount}</span>
+                          <span className="truncate">{personLabelPlural}</span>
+                        </span>
+                        <span className="h-4 w-px shrink-0 bg-slate-200" />
+                        <span className="flex min-w-0 flex-1 items-center justify-end gap-1.5 text-xs font-bold text-slate-600">
+                          <User size={14} className="shrink-0" style={{ color: brandSecondary }} />
+                          <span className="font-black" style={{ color: brandSecondary }}>{teamCount}</span>
+                          <span>equipo</span>
+                        </span>
+                      </button>
+
+                      <div className="mt-2 flex min-w-0 items-center justify-between gap-2">
+                        <p className="min-w-0 truncate text-[10px] text-slate-400" title={teamSummary || 'Sin personal asignado'}>
+                          {teamSummary || 'Sin personal asignado'}
+                        </p>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {group.institucionalDrive && (
+                            <button
+                              type="button"
+                              onClick={() => window.open(group.institucionalDrive, '_blank', 'noopener,noreferrer')}
+                              className="rounded-md p-1 transition hover:brightness-95"
+                              style={{ color: brandSecondary }}
+                              title="Abrir Drive institucional"
+                              aria-label={`Abrir Drive de ${group.name}`}
+                            >
+                              <ExternalLink size={14} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedGroupDetails(group)}
+                            className="whitespace-nowrap text-[10px] font-extrabold transition hover:underline"
+                            style={{ color: brandPrimary }}
+                          >
+                            Ver detalle
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
+
+      {/* ==========================================
+          VISTA RÁPIDA DE PERSONA
+      =========================================== */}
 
       {selectedStudent && (
-        <StudentDetailView student={selectedStudent} user={user} db={db} appId={appId} onClose={() => setSelectedStudent(null)} onEdit={(s) => { setSelectedStudent(null); setFullFileStudent(s); }} />
-      )}
-
-      {fullFileStudent && (
-        <div className="fixed inset-0 bg-slate-900/60 z-[1000] flex items-center justify-center p-4 lg:p-10 backdrop-blur-md animate-in fade-in">
-          <div className="bg-white rounded-[40px] w-full max-w-5xl shadow-2xl overflow-hidden flex flex-col max-h-[95vh] border border-white/20">
-            <div className="p-6 lg:p-8 bg-slate-900 text-white flex justify-between items-center shrink-0">
-                <div className="flex items-center gap-5">
-                  <div className="w-16 h-16 lg:w-20 lg:h-20 rounded-3xl bg-gradient-to-br from-orange-400 to-orange-600 p-1 shadow-lg">
-                    {fullFileStudent.photoUrl ? 
-                      <img src={fullFileStudent.photoUrl} className="w-full h-full object-cover rounded-[22px]"/> : 
-                      <div className="w-full h-full flex items-center justify-center bg-slate-800 rounded-[22px] font-black text-2xl">{fullFileStudent.firstName[0]}</div>
-                    }
-                  </div>
-                  <div>
-                    <h3 className="text-xl lg:text-3xl font-black uppercase italic tracking-tighter leading-none">
-                      {fullFileStudent.lastName}, {fullFileStudent.firstName}
-                    </h3>
-                    <div className="flex gap-2 mt-2">
-                      <span className="bg-white/10 text-orange-400 px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest border border-white/5">Legajo Digital</span>
-                      <span className="bg-white/10 text-slate-400 px-3 py-1 rounded-full text-[10px] font-bold border border-white/5">DNI: {fullFileStudent.dni || '-'}</span>
-                    </div>
-                  </div>
-                </div>
-                <button onClick={() => setFullFileStudent(null)} className="p-3 bg-white/5 rounded-full hover:bg-red-500 transition-all hover:rotate-90"><X size={24}/></button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto bg-slate-50 p-6 lg:p-10 custom-scrollbar">
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 lg:gap-8">
-                  <div className="space-y-6">
-                    <section className="bg-white p-6 rounded-[35px] shadow-sm border border-slate-100">
-                      <h4 className="text-violet-600 font-black text-[11px] uppercase mb-4 flex items-center gap-2 border-b border-violet-50 pb-2">
-                        <User size={16}/> Información Base
-                      </h4>
-                    <div className="space-y-4">
-                        <div><p className="text-[9px] text-slate-400 font-bold uppercase">Diagnóstico (DX)</p><p className="font-black text-slate-700 bg-violet-50 p-2 rounded-xl text-sm mt-1 uppercase inline-block">{fullFileStudent.dx || 'S/D'}</p></div>
-                        <div><p className="text-[9px] text-slate-400 font-bold uppercase">Edad Actual</p><p className="font-black text-slate-700 text-base">{calculateAge(fullFileStudent.birthDate)} años</p></div>
-                        <div><p className="text-[9px] text-slate-400 font-bold uppercase">Fecha de Nacimiento</p><p className="font-bold text-slate-600 text-sm">{getSafeDate(fullFileStudent.birthDate)}</p></div>
-                      </div>
-                    </section>
-
-                    <section className="bg-white p-6 rounded-[35px] shadow-sm border border-slate-100">
-                      <h4 className="text-emerald-600 font-black text-[11px] uppercase mb-4 flex items-center gap-2 border-b border-emerald-50 pb-2">
-                        <Activity size={16}/> Cobertura Médica
-                      </h4>
-                      <div className="space-y-4">
-                        <div><p className="text-[9px] text-slate-400 font-bold uppercase">Obra Social</p><p className="font-black text-slate-700 text-sm mt-1">{fullFileStudent.healthInsurance || 'No declarada'}</p></div>
-                        <div>
-                          <p className="text-[9px] text-slate-400 font-bold uppercase">Vencimiento CUD</p>
-                          <p className={`font-black text-sm mt-1 ${checkCudStatus(fullFileStudent.cudExpiration).status === 'expired' ? 'text-red-500' : 'text-slate-700'}`}>
-                            {getSafeDate(fullFileStudent.cudExpiration) || 'Sin fecha cargada'}
-                          </p>
-                        </div>
-                      </div>
-                    </section>
-                  </div>
-
-                 <div className="space-y-6">
-                    <section className="bg-white p-6 rounded-[35px] shadow-sm border border-slate-100 h-full">
-                      <h4 className="text-orange-600 font-black text-[11px] uppercase mb-4 flex items-center gap-2 border-b border-orange-50 pb-2"><Users size={16}/> Grupo Familiar</h4>
-                      <div className="space-y-6">
-                        <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100">
-                          <p className="text-[9px] text-orange-500 font-black uppercase mb-1">Madre / Tutor 1</p>
-                          <p className="font-black text-slate-700 text-sm">{fullFileStudent.motherName || 'No cargado'}</p>
-                          <p className="text-blue-600 font-bold text-xs mt-1 flex items-center gap-1"><Phone size={10}/> {fullFileStudent.motherContact || '-'}</p>
-                        </div>
-                        <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100">
-                          <p className="text-[9px] text-orange-500 font-black uppercase mb-1">Padre / Tutor 2</p>
-                          <p className="font-black text-slate-700 text-sm">{fullFileStudent.fatherName || 'No cargado'}</p>
-                          <p className="text-blue-600 font-bold text-xs mt-1 flex items-center gap-1"><Phone size={10}/> {fullFileStudent.fatherContact || '-'}</p>
-                        </div>
-                        <div className="pt-2"><p className="text-[9px] text-slate-400 font-bold uppercase">Domicilio</p><div className="flex items-start gap-2 mt-1"><MapPin size={14} className="text-slate-300 shrink-0 mt-1"/><p className="font-bold text-slate-600 text-sm leading-tight">{fullFileStudent.address || 'Sin dirección registrada'}</p></div></div>
-                      </div>
-                    </section>
-                  </div>
-
-                  <div className="space-y-6">
-                    <section className="bg-indigo-900 text-white p-6 rounded-[35px] shadow-xl">
-                      <h4 className="text-indigo-300 font-black text-[11px] uppercase mb-4 flex items-center gap-2 border-b border-white/10 pb-2">
-                        <GraduationCap size={16}/> Situación Escolar
-                      </h4>
-                      <div className="space-y-4">
-                        <div className="flex justify-between items-center">
-                          <span className="text-[10px] font-bold text-indigo-300 uppercase">Modalidad</span>
-                          <span className="font-black text-sm uppercase">{fullFileStudent.modality || 'Sede'}</span>
-                        </div>
-                        <div className="flex justify-between items-center">
-                          <span className="text-[10px] font-bold text-indigo-300 uppercase">Nivel Actual</span>
-                          <span className="font-black text-sm uppercase">{fullFileStudent.level || '-'}</span>
-                        </div>
-                        <div className="mt-4 p-3 bg-white/5 rounded-2xl border border-white/10">
-                          <p className="text-[9px] font-black text-indigo-300 uppercase mb-2">Responsables de Aula</p>
-                          <p className="text-[10px] font-bold mb-1">TM: <span className="text-white">{fullFileStudent.teacherMorning || '-'}</span></p>
-                          <p className="text-[10px] font-bold">TT: <span className="text-white">{fullFileStudent.teacherAfternoon || '-'}</span></p>
-                        </div>
-                      </div>
-                    </section>
-
-                    <div className="mt-4 p-4 bg-orange-50 rounded-2xl border border-orange-100">
-                      <p className="text-[9px] font-black text-orange-600 uppercase mb-2 flex items-center gap-1">
-                        <MessageSquare size={12}/> Últimas novedades del grupo
-                      </p>
-                      <div className="space-y-2 max-h-32 overflow-y-auto no-scrollbar">
-                        {groupMessages[viewMode === 'Sede' ? (fullFileStudent[`group${turn === 'morning' ? 'Morning' : 'Afternoon'}`]) : (fullFileStudent[`dai${turn === 'morning' ? 'Morning' : 'Afternoon'}`])]?.slice(0, 3).map(m => (
-                          <div key={m.id} className="bg-white p-2 rounded-xl shadow-sm border border-orange-50">
-                            <p className="text-[8px] font-bold text-slate-400 uppercase">{m.author}</p>
-                            <p className="text-[10px] text-slate-600 leading-tight">{m.text}</p>
-                          </div>
-                        )) || <p className="text-[10px] text-orange-300 italic">Sin novedades recientes.</p>}
-                      </div>
-                    </div>
-
-                    <section className="bg-emerald-50 p-6 rounded-[35px] border border-emerald-100 h-fit">
-                      <h4 className="text-emerald-700 font-black text-[11px] uppercase mb-4 flex items-center gap-2 border-b border-emerald-200 pb-2">
-                        <Shield size={16}/> Autorizaciones
-                      </h4>
-                      <div>
-                        <p className="text-[9px] text-emerald-600 font-black uppercase mb-2">Retira de la Institución:</p>
-                        <div className="bg-white/60 p-4 rounded-2xl text-xs font-bold text-slate-600 italic leading-relaxed">
-                          "{fullFileStudent.pickupInfo || 'No hay información de retiro cargada.'}"
-                        </div>
-                      </div>
-                    </section>
-                  </div>
-                </div>
-            </div>
-
-            <div className="p-6 bg-white border-t border-slate-100 flex justify-center gap-4 shrink-0">
-                <button onClick={() => setFullFileStudent(null)} className="px-8 py-4 bg-slate-100 text-slate-500 rounded-2xl font-black uppercase text-xs hover:bg-slate-200 transition-all">Cerrar</button>
-                <button onClick={() => { printGroups([fullFileStudent]) }} className="px-8 py-4 bg-slate-900 text-white rounded-2xl font-black uppercase text-xs shadow-lg flex items-center gap-2 hover:scale-105 transition-all"><Printer size={16}/> Imprimir Legajo</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-     {showBitacoraModal && (() => {
-        const liveStudent = students.find(s => s.id === showBitacoraModal.id) || showBitacoraModal;
-        
-      // Unificamos incidentes de aula y todo el historial de gabinete/trabajo social
-        const normales = (liveStudent.incidents || []).map(inc => ({ ...inc, source: 'aula' }));
-        
-        const sociales = [];
-        (socialCases || []).filter(c => {
-          if (c.studentId && c.studentId === liveStudent.id) return true;
-          if (c.dni && liveStudent.dni && c.dni === liveStudent.dni) return true;
-          return false;
-        }).forEach(c => {
-          // Extraemos CADA NOTA que Trabajo Social haya escrito en el historial del caso
-          if (c.history && Array.isArray(c.history)) {
-            c.history.forEach(h => {
-              sociales.push({
-                date: h.date || new Date().toISOString(),
-                text: h.text,
-                author: h.author || 'Gabinete',
-                severity: (c.status === 'Archivado' || c.status === 'Reincorporado') ? 'low' : 'high',
-                source: 'social',
-                isClosed: c.status === 'Archivado' || c.status === 'Reincorporado'
-              });
-            });
+        <QuickStudentModal
+          student={selectedStudent}
+          institutionMode={institutionMode}
+          personLabel={personLabel}
+          groupsForStudent={assignedGroupsForStudent(
+            selectedStudent
+          )}
+          onClose={() =>
+            setSelectedStudent(null)
           }
-        });
+          onOpenFullLegajo={() =>
+            openFullLegajo(
+              selectedStudent
+            )
+          }
+          onOpenBitacora={() => {
+            setShowBitacoraModal(
+              selectedStudent
+            );
+            setSelectedStudent(null);
+          }}
+        />
+      )}
 
-        const historialUnificado = [...normales, ...sociales].sort((a, b) => new Date(b.date) - new Date(a.date));
-        return (
-          <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[600] flex items-center justify-center p-4">
-            <div className="bg-white rounded-[40px] w-full max-w-sm p-6 shadow-2xl border-t-8 border-emerald-500 animate-in zoom-in-95 flex flex-col max-h-[90vh]">
-              <div className="flex justify-between items-center mb-4 shrink-0">
-                <div>
-                  <h3 className="text-lg font-black text-gray-800 uppercase italic">Bitácora Express</h3>
-                  <p className="text-xs text-gray-500 font-bold">{liveStudent.firstName} {liveStudent.lastName}</p>
-                </div>
-                <div className="flex gap-2">
-                  <button onClick={() => imprimirBitacora(liveStudent, historialUnificado)} className="bg-violet-100 text-violet-700 p-2 rounded-full hover:bg-violet-200 transition" title="Imprimir Historial">
-                    <Printer size={20}/>
-                  </button>
-                  <button onClick={() => { setShowBitacoraModal(null); setIsWriting(false); }} className="bg-gray-100 p-2 rounded-full hover:bg-gray-200 transition">
-                    <X size={20}/>
-                  </button>
-                </div>
-              </div>
+      {/* ==========================================
+          BITÁCORA EXPRESS
+      =========================================== */}
 
-              <div className="shrink-0 mb-4">
-                {!isWriting ? (
-                  <div className="grid grid-cols-2 gap-2">
-                    {INCIDENT_TYPES.map((type) => (
-                      <button key={type.label} onClick={() => handleSaveIncident(type.label, type.severity)} disabled={savingIncident} className={`p-2.5 rounded-xl border-2 flex flex-col items-center justify-center gap-0.5 transition active:scale-95 ${type.color} ${savingIncident ? "opacity-50" : "hover:brightness-95"}`}>
-                        <span className="text-xl">{type.emoji}</span>
-                        <span className="text-[9px] font-black uppercase text-center leading-tight">{type.label}</span>
-                      </button>
-                    ))}
-                    <button onClick={() => setIsWriting(true)} className="col-span-2 py-2 bg-gray-900 text-white rounded-xl font-black text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 hover:bg-gray-800 transition">
-                      <Edit3 size={12}/> Redactar Nota Escrita
-                    </button>
-                  </div>
-                ) : (
-                  <div className="animate-in slide-in-from-bottom">
-                    <textarea autoFocus value={newNote} onChange={e => setNewNote(e.target.value)} placeholder="¿Qué pasó?..." className="w-full p-3 bg-gray-50 border rounded-xl text-xs mb-2 h-24 outline-none resize-none font-medium" />
-                    <div className="flex gap-2">
-                      <button type="button" onClick={() => setIsWriting(false)} className="flex-1 py-2 bg-gray-100 text-gray-500 rounded-xl font-black uppercase text-[10px]">Cancelar</button>
-                      <button type="button" onClick={() => handleSaveIncident("Nota", "medium", newNote)} disabled={!newNote.trim() || savingIncident} className="flex-[2] py-2 bg-violet-600 text-white rounded-xl font-black uppercase text-[10px] shadow-md">Guardar Nota</button>
-                    </div>
-                  </div>
-                )}
-              </div>
+      {showBitacoraModal &&
+        currentBitacoraStudent && (
+          <BitacoraExpressModal
+            student={
+              currentBitacoraStudent
+            }
+            entries={
+              currentBitacoraEntries
+            }
+            personLabel={personLabel}
+            isWriting={isWriting}
+            newNote={newNote}
+            setNewNote={setNewNote}
+            setIsWriting={setIsWriting}
+            saving={savingIncident}
+            onClose={() => {
+              setShowBitacoraModal(
+                null
+              );
+              setIsWriting(false);
+              setNewNote('');
+              setEditingBitacoraEntry(
+                null
+              );
+              setEditingBitacoraText(
+                ''
+              );
+            }}
+            onQuickIncident={
+              handleQuickIncident
+            }
+            onSaveNote={
+              handleSaveWrittenNote
+            }
+            editingEntry={
+              editingBitacoraEntry
+            }
+            editingText={
+              editingBitacoraText
+            }
+            setEditingText={
+              setEditingBitacoraText
+            }
+            onStartEdit={
+              handleStartEditBitacora
+            }
+            onSaveEdit={
+              handleSaveEditBitacora
+            }
+            onCancelEdit={() => {
+              setEditingBitacoraEntry(
+                null
+              );
+              setEditingBitacoraText(
+                ''
+              );
+            }}
+            onDelete={
+              handleDeleteBitacora
+            }
+            onPrint={() =>
+              printBitacora(
+                currentBitacoraStudent,
+                currentBitacoraEntries
+              )
+            }
+          />
+        )}
 
-              <div className="flex-1 overflow-y-auto border-t pt-3 space-y-2 pr-1 select-none" style={{ scrollbarWidth: 'thin' }}>
-                <p className="text-[10px] font-black text-gray-400 uppercase tracking-wider mb-2">Registros recientes:</p>
-                {historialUnificado.length === 0 ? (
-                  <p className="text-[11px] text-gray-400 italic text-center py-4">Sin registros previos en esta etapa.</p>
-                ) : (
-                  historialUnificado.map((inc, idx) => {
-                    const colorSev = inc.source === 'social' 
-                      ? (inc.isClosed ? 'bg-slate-50 border-slate-200 text-slate-500' : 'bg-red-50 border-red-200 text-red-800 ring-1 ring-red-300')
-                      : (inc.severity === 'positive' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : inc.severity === 'high' ? 'bg-red-50 border-red-200 text-red-800' : inc.severity === 'medium' ? 'bg-orange-50 border-orange-200 text-orange-800' : 'bg-gray-50 border-gray-200 text-gray-600');
-                    
-                    return (
-                      <div key={idx} className={`p-2.5 rounded-xl border flex justify-between items-start text-xs ${colorSev}`}>
-                        <div className="flex-1 pr-2">
-                          <p className="text-[8px] font-bold opacity-60 uppercase mb-0.5">
-                            {inc.date ? new Date(inc.date).toLocaleDateString('es-AR') : 'Fecha s/d'} • Origen: {inc.source === 'social' ? 'Gabinete' : 'Aula'} • Por: {inc.author || 'Docente'}
-                          </p>
-                          <p className={`font-bold leading-tight ${inc.isClosed ? 'line-through' : ''}`}>{inc.text || inc.type}</p>
-                        </div>
-                        {inc.source === 'aula' && (
-                          <button type="button" onClick={() => deleteIncident(liveStudent.id, inc)} className="text-gray-400 hover:text-red-600 p-0.5 rounded-lg transition" title="Eliminar Registro">
-                            <X size={14} strokeWidth={3}/>
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          </div>
-        );
-      })()}
+      {/* ==========================================
+          VISTA DEL GRUPO
+      =========================================== */}
+
+     {/* ==========================================
+          VISTA DEL GRUPO
+      =========================================== */}
 
       {selectedGroupDetails && (
-        <div className="fixed inset-0 bg-slate-100 z-[500] flex flex-col animate-in fade-in">
-          <div className="p-4 border-b-4 border-violet-100 flex justify-between items-center bg-white shrink-0 shadow-sm">
-            <div className="flex items-center gap-3">
-              <div className="bg-violet-600 text-white p-2 rounded-xl shadow-lg"><Users size={20}/></div>
-              <div>
-                <h2 className="text-xl font-black uppercase italic text-slate-800 leading-none">{selectedGroupDetails.name}</h2>
-                <p className="text-[9px] font-bold text-violet-400 uppercase tracking-widest mt-1">Gestión de Grupo y Mural</p>
-              </div>
-            </div>
-            <button onClick={() => setSelectedGroupDetails(null)} className="p-3 bg-slate-100 rounded-full text-slate-400 hover:text-red-500 transition-all"><X size={24}/></button>
-          </div>
-          
-          <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">
-            <div className="w-full lg:w-[400px] bg-white border-r flex flex-col overflow-y-auto custom-scrollbar border-slate-200">
-              <div className="p-4 grid grid-cols-2 gap-2 border-b border-slate-50 bg-slate-50/50">
-                
-                <button onClick={() => window.open(selectedGroupDetails.driveLink, '_blank')} className="p-3 bg-blue-100 text-blue-700 rounded-2xl font-black text-[9px] uppercase flex items-center justify-center gap-2 shadow-sm hover:bg-blue-200 transition-all"><FileText size={16}/> DRIVE</button>
-              </div>
-
-              <div className="p-4">
-                <div className="flex items-center gap-2 mb-4 text-violet-900">
-                  <GraduationCap size={18}/>
-                  <h3 className="font-black uppercase italic text-sm">Seguimiento de Informes</h3>
-                </div>
-
-                <div className="flex bg-slate-100 p-1 rounded-2xl mb-4">
-                  {[1, 2, 3].map(n => (
-                    <button key={n} onClick={() => setInformeEpoca(n)} className={`flex-1 py-2 rounded-xl text-[9px] font-black uppercase transition-all ${informeEpoca === n ? 'bg-white text-violet-600 shadow-sm' : 'text-slate-400'}`}>Etapa {n}</button>
-                  ))}
-                </div>
-
-                <div className="space-y-2">
-                  {selectedGroupDetails.students.sort((a,b)=>a.lastName.localeCompare(b.lastName)).map(s => {
-                    const status = s[`informe${informeEpoca}`]?.status || 'Pendiente';
-                    const colorMap = {
-                      'Pendiente': 'bg-slate-100 text-slate-400 border-slate-200',
-                      'Hecho': 'bg-blue-500 text-white border-blue-600 shadow-blue-100',
-                      'Impreso': 'bg-orange-500 text-white border-orange-600 shadow-orange-100',
-                      'Enviado': 'bg-emerald-500 text-white border-emerald-600 shadow-emerald-100',
-                      'Archivado': 'bg-slate-800 text-white border-slate-900 shadow-slate-200'
-                    };
-
-                    return (
-                      <div key={s.id} className="flex items-center justify-between p-3 bg-white rounded-2xl border-2 border-slate-50 hover:border-violet-100 transition-all">
-                        <span className="font-bold text-xs text-slate-700 uppercase truncate pr-2">{s.lastName}, {s.firstName}</span>
-                        <button 
-                          onClick={() => handleToggleInformeGrupo(s, informeEpoca)} 
-                          className={`px-3 py-2 rounded-xl text-[8px] font-black uppercase border-b-4 shadow-sm active:scale-95 transition-all ${colorMap[status] || colorMap['Pendiente']}`}
-                        >
-                          {status}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex-1 flex flex-col bg-slate-50 relative">
-                <div className="absolute inset-0 opacity-[0.03] pointer-events-none" style={{ backgroundImage: `url("https://www.transparenttextures.com/patterns/cubes.png")` }}></div>
-
-                <div className="p-4 bg-white border-b flex items-center justify-between shrink-0 z-10 shadow-sm">
-                  <div className="flex items-center gap-2">
-                    <div className="p-2 bg-orange-500 text-white rounded-lg"><MessageSquare size={16}/></div>
-                    <h3 className="font-black text-slate-800 uppercase italic text-sm">Muro de Intercambio</h3>
-                  </div>
-                  <span className="text-[9px] font-black text-slate-400 uppercase tracking-widest bg-slate-100 px-2 py-1 rounded-full">Novedades del día</span>
-                </div>
-
-                <div className="flex-1 overflow-y-auto p-4 lg:p-8 flex flex-col-reverse space-y-4 custom-scrollbar z-10">
-                    {(!groupMessages[selectedGroupDetails.name] || groupMessages[selectedGroupDetails.name].length === 0) ? (
-                      <div className="flex-1 flex flex-col items-center justify-center text-center p-10 animate-pulse">
-                        <div className="w-20 h-20 bg-slate-200 rounded-full flex items-center justify-center mb-4">
-                          <Send size={30} className="text-slate-400" />
-                        </div>
-                        <h4 className="text-slate-500 font-black uppercase text-xs italic">El muro está vacío</h4>
-                        <p className="text-slate-400 text-[10px] mt-1 font-bold uppercase">¡Escribí la primera novedad del grupo!</p>
-                      </div>
-                    ) : (
-                      groupMessages[selectedGroupDetails.name].map(m => (
-                        <div key={m.id} className={`flex flex-col ${m.authorId === user.id ? 'items-end' : 'items-start'}`}>
-                          <div className={`max-w-[90%] lg:max-w-[70%] p-4 rounded-[28px] shadow-sm relative group ${
-                            m.authorId === user.id 
-                            ? 'bg-violet-600 text-white rounded-tr-none' 
-                            : 'bg-white text-slate-700 rounded-tl-none border border-slate-200'
-                          }`}>
-                            <p className={`text-[8px] font-black uppercase mb-1 tracking-tighter ${m.authorId === user.id ? 'text-violet-200' : 'text-violet-500'}`}>
-                              {m.author} • {m.createdAt?.seconds ? new Date(m.createdAt.seconds * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : 'Ahora'}
-                            </p>
-                            <p className="text-sm font-bold leading-tight">{m.text}</p>
-                          </div>
-                        </div>
-                      ))
-                    )}
-                </div>
-
-                <div className="p-4 lg:p-6 bg-white border-t-2 border-slate-100 z-10 shadow-[0_-4px_20px_rgba(0,0,0,0.03)]">
-                  <form onSubmit={(e) => handleAddGroupComment(e, selectedGroupDetails.name)} className="max-w-4xl mx-auto flex gap-2">
-                    <input 
-                      name="comment" 
-                      autoComplete="off" 
-                      placeholder="Escribí algo importante para el equipo..." 
-                      className="flex-1 p-4 bg-slate-50 border-2 border-slate-200 rounded-[30px] text-sm font-bold text-slate-700 outline-none focus:border-orange-300 focus:bg-white transition-all shadow-inner" 
-                    />
-                    <button type="submit" className="bg-orange-500 text-white p-4 rounded-full shadow-lg shadow-orange-200 active:scale-95 transition-all hover:bg-orange-600">
-                      <Send size={24}/>
-                    </button>
-                  </form>
-                </div>
-            </div>
-          </div>
-        </div>
+        <GroupDetailModal
+          group={
+            gruposFinales.find(g => g.id === selectedGroupDetails.id) ||
+            selectedGroupDetails
+          }
+          institutionMode={institutionMode}
+          groupLabel={groupLabel}
+          personLabelPlural={personLabelPlural}
+          messages={sortedGroupMessages}
+          onClose={() => setSelectedGroupDetails(null)}
+          onOpenStudent={student => setSelectedStudent(student)}
+          onOpenBitacora={student => {
+            setShowBitacoraModal(student);
+            setSelectedGroupDetails(null);
+          }}
+          onAddComment={event =>
+            handleAddGroupComment(event, selectedGroupDetails)
+          }
+          onOpenDrive={() => {
+            if (selectedGroupDetails.institucionalDrive) {
+              window.open(
+                selectedGroupDetails.institucionalDrive,
+                '_blank',
+                'noopener,noreferrer'
+              );
+            }
+          }}
+          onManageMembers={
+            isManagement
+              ? () => setManagingMembersGroup(selectedGroupDetails)
+              : null
+          }
+          onEdit={
+            isManagement
+              ? () => openEditGroup(selectedGroupDetails)
+              : null
+          }
+        />
       )}
+
+      {/* ==========================================
+          GESTIONAR INTEGRANTES DEL GRUPO / TALLER
+      =========================================== */}
+
+      {managingMembersGroup && (
+        <ManageGroupMembersModal
+          group={
+            gruposFinales.find(g => g.id === managingMembersGroup.id) ||
+            managingMembersGroup
+          }
+          allStudents={students}
+          turnOptions={turnOptions}
+          groupLabel={groupLabel}
+          personLabel={personLabel}
+          personLabelPlural={personLabelPlural}
+          savingMemberId={savingMemberId}
+          onToggleMember={handleToggleStudentInGroup}
+          onClose={() => setManagingMembersGroup(null)}
+        />
+      )}
+
+      {/* ==========================================
+          CREAR / EDITAR GRUPO
+      =========================================== */}
 
       {editingGroup && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[600] flex items-center justify-center p-4">
-          <form onSubmit={handleUpdateGroup} className="bg-white rounded-[40px] w-full max-w-sm p-8 shadow-2xl border-t-8 border-violet-600 max-h-[90vh] overflow-y-auto no-scrollbar">
-            <div className="flex justify-between items-center mb-6">
-              <h3 className="text-xl font-black text-violet-900 uppercase italic">Editar Grupo</h3>
-              <button type="button" onClick={() => setEditingGroup(null)}><X size={20}/></button>
-            </div>
-            
-            <div className="space-y-4">
-              <div>
-                <label className="text-[10px] font-black text-slate-400 uppercase ml-1 tracking-widest">Nombre Grupo</label>
-                <input name="groupName" defaultValue={editingGroup.name} className="w-full p-3 bg-slate-50 rounded-xl font-black text-sm uppercase outline-none border-b-2 border-violet-200" />
-              </div>
-              
-              <div>
-                <label className="text-[10px] font-black text-slate-400 uppercase ml-1 tracking-widest">Aula Física</label>
-                <input name="classroom" defaultValue={editingGroup.classroom || ""} className="w-full p-3 bg-slate-50 rounded-xl font-bold text-sm outline-none" />
-              </div>
-
-              <datalist id="lista-personal">
-                {usersList.map(u => (
-                  <option key={u.id} value={u.fullName} />
-                ))}
-              </datalist>
-
-              <div>
-                <label className="text-[10px] font-black text-violet-600 uppercase ml-1 tracking-widest">Docente Titular</label>
-                <input 
-                  name="teacher" 
-                  list="lista-personal"
-                  placeholder="Escribí para buscar..."
-                  autoComplete="off"
-                  defaultValue={editingGroup.teacher || ""} 
-                  className="w-full p-3 bg-violet-50 rounded-xl font-bold text-xs uppercase outline-none border border-violet-100"
-                />
-              </div>
-
-              <div>
-                <label className="text-[10px] font-black text-violet-400 uppercase ml-1 tracking-widest">Docente Pareja</label>
-                <input 
-                  name="teacher2" 
-                  list="lista-personal"
-                  placeholder="Escribí para buscar..."
-                  autoComplete="off"
-                  defaultValue={editingGroup.teacher2 || ""} 
-                  className="w-full p-3 bg-slate-50 rounded-xl font-bold text-xs uppercase outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="text-[10px] font-black text-orange-600 uppercase ml-1 tracking-widest">Auxiliar / Preceptor</label>
-                <input 
-                  name="aux" 
-                  list="lista-personal"
-                  placeholder="Escribí para buscar..."
-                  autoComplete="off"
-                  defaultValue={editingGroup.aux || ""} 
-                  className="w-full p-3 bg-orange-50 rounded-xl font-bold text-xs uppercase outline-none border border-orange-100"
-                />
-              </div>
-
-              <div>
-                <label className="text-[10px] font-black text-violet-600 uppercase">Profesores Especiales</label>
-                <div className="grid grid-cols-2 gap-2 mt-2">
-                  {[
-                    { name: 'profePlastica', label: 'Plástica' },
-                    { name: 'profeMusica', label: 'Música' },
-                    { name: 'profeEF', label: 'Ed. Física' },
-                    { name: 'profePsico', label: 'Psicomotricidad' }
-                  ].map((esp) => (
-                    <input 
-                      key={esp.name} 
-                      name={esp.name} 
-                      list="lista-personal"
-                      placeholder={`Buscar ${esp.label}...`}
-                      autoComplete="off"
-                      defaultValue={editingGroup[esp.name] || ""} 
-                      className="p-2 bg-gray-50 rounded-lg text-xs font-bold border outline-none w-full"
-                    />
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="text-[10px] font-black text-emerald-600 uppercase ml-1 tracking-widest">Carpeta Informes</label>
-                <input name="driveLink" defaultValue={editingGroup.driveLink || ""} className="w-full p-3 bg-emerald-50 border border-emerald-100 rounded-xl text-xs font-bold text-emerald-800 outline-none" />
-              </div>
-
-              
-
-              <button type="submit" disabled={updatingGroup} className="w-full py-4 bg-violet-600 text-white rounded-2xl font-black shadow-lg uppercase text-xs mt-4 hover:scale-[1.02] transition-all">
-                {updatingGroup ? "Guardando..." : "Aplicar Cambios en todo el Grupo"}
-              </button>
-            </div>
-          </form>
-        </div> 
+        <GroupFormModal
+          editingGroup={
+            editingGroup
+          }
+          institutionMode={
+            institutionMode
+          }
+          groupLabel={groupLabel}
+          groupLabelPlural={
+            groupLabelPlural
+          }
+          turnOptions={turnOptions}
+          scheduleTypeOptions={
+            scheduleTypeOptions
+          }
+          roleOptions={roleOptions}
+          defaultGroupRole={defaultGroupRole}
+          normalizeRoles={
+            normalizeRoles
+          }
+          staffList={staffList}
+          staffSelections={
+            staffSelections
+          }
+          setStaffSelections={
+            setStaffSelections
+          }
+          onClose={() => {
+            setEditingGroup(null);
+            setStaffSelections({});
+          }}
+          onSubmit={
+            handleUpdateGroup
+          }
+          saving={updatingGroup}
+        />
       )}
 
+      {/* ==========================================
+          IMPRESIÓN
+      =========================================== */}
+
       {showPrintOptions && (
-        <div className="fixed inset-0 bg-black/60 z-[1000] flex items-center justify-center p-4 backdrop-blur-sm">
-          <div className="bg-white rounded-[40px] w-full max-w-sm p-8 shadow-2xl border-t-8 border-violet-600">
-            <h3 className="text-xl font-black text-violet-900 uppercase italic mb-4">¿Qué imprimir?</h3>
-            <div className="flex flex-col gap-3 mb-6">
-              <button onClick={() => setPrintMode('students')} className={`p-4 rounded-2xl border-2 text-left transition-all ${printMode === 'students' ? 'border-violet-600 bg-violet-50' : 'border-slate-100'}`}><p className="font-black text-xs uppercase text-violet-900">Listado de Alumnos</p><p className="text-[10px] text-slate-500">DNI, Fecha de nacimiento y contactos.</p></button>
-              <button onClick={() => setPrintMode('staff')} className={`p-4 rounded-2xl border-2 text-left transition-all ${printMode === 'staff' ? 'border-violet-600 bg-violet-50' : 'border-slate-100'}`}><p className="font-black text-xs uppercase text-violet-900">Listado de Staff</p><p className="text-[10px] text-slate-500">Grilla de Docentes, Auxiliares y Aulas.</p></button>
-            </div>
-            <button onClick={() => { printGroups(groupsToPrint); setShowPrintOptions(false); }} className="w-full py-4 bg-violet-600 text-white rounded-2xl font-black uppercase text-xs shadow-lg mb-2">Confirmar e Imprimir</button>
-            <button onClick={() => setShowPrintOptions(false)} className="w-full py-3 text-gray-400 font-bold uppercase text-[10px]">Cancelar</button>
-          </div>
-        </div>
+        <PrintOptionsModal
+          printMode={printMode}
+          setPrintMode={
+            setPrintMode
+          }
+          onClose={() =>
+            setShowPrintOptions(
+              false
+            )
+          }
+          onConfirm={() => {
+            printGroups(
+              groupsToPrint
+            );
+            setShowPrintOptions(
+              false
+            );
+          }}
+          groupLabelPlural={
+            groupLabelPlural
+          }
+          personLabelPlural={
+            personLabelPlural
+          }
+          printFields={printFields}
+          setPrintFields={setPrintFields}
+          brandPrimary={brandPrimary}
+          brandPrimarySoft={brandPrimarySoft}
+        />
       )}
     </div>
   );
+}
+
+function QuickStudentModal({
+  student,
+  institutionMode,
+  personLabel,
+  groupsForStudent,
+  onClose,
+  onOpenFullLegajo,
+  onOpenBitacora
+}) {
+  const age = calculateAge(
+    student.birthDate
+  );
+  const driveFolderUrl = String(student?.driveFolderUrl || '').trim();
+  const safeDriveFolderUrl = /^https?:\/\//i.test(driveFolderUrl)
+    ? driveFolderUrl
+    : '';
+
+  return (
+    <div className="fixed inset-0 z-[700] bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <div className="bg-white rounded-t-3xl sm:rounded-[32px] w-full max-w-2xl max-h-[96dvh] sm:max-h-[92vh] overflow-hidden shadow-2xl flex flex-col">
+
+        <div className="p-3 sm:p-5 md:p-6 border-b border-slate-100 flex items-center justify-between gap-2 sm:gap-4 shrink-0">
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="w-16 h-16 rounded-2xl bg-violet-100 overflow-hidden flex items-center justify-center text-violet-600 shrink-0">
+              {student.photoUrl ? (
+                <img
+                  src={student.photoUrl}
+                  alt=""
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <User size={25} />
+              )}
+            </div>
+
+            <div className="min-w-0">
+              <h3 className="text-xl font-black text-slate-900 truncate">
+                {student.lastName || ''}, {student.firstName || ''}
+              </h3>
+
+              <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 mt-1">
+                Legajo rápido · {personLabel}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-10 min-w-10 p-2.5 rounded-xl bg-slate-100 text-slate-500 hover:text-red-500 transition"
+          >
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 md:p-6 space-y-5">
+
+          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <MiniInfo
+              icon={<FileText size={15} />}
+              label="DNI"
+              value={
+                student.dni ||
+                'Sin datos'
+              }
+            />
+
+            <MiniInfo
+              icon={<CalendarDays size={15} />}
+              label="Nacimiento"
+              value={
+                formatDate(
+                  student.birthDate
+                ) || 'Sin datos'
+              }
+            />
+
+            <MiniInfo
+              icon={<User size={15} />}
+              label="Edad"
+              value={
+                age === null
+                  ? 'Sin datos'
+                  : `${age} años`
+              }
+            />
+
+            <MiniInfo
+              icon={<Phone size={15} />}
+              label="Teléfono"
+              value={
+                student.phone ||
+                'Sin datos'
+              }
+            />
+          </div>
+
+          <section className="bg-slate-50 rounded-2xl border border-slate-200 p-4">
+            <p className="text-[9px] font-black uppercase tracking-widest text-slate-400 mb-3">
+              Contactos
+            </p>
+
+            <div className="grid md:grid-cols-2 gap-4">
+              <ContactQuick
+                icon={<User size={15} />}
+                label="Responsable 1"
+                value={student.motherName || 'Sin cargar'}
+                detail={student.motherContact || ''}
+              />
+
+              <ContactQuick
+                icon={<User size={15} />}
+                label="Responsable 2"
+                value={student.fatherName || 'Sin cargar'}
+                detail={student.fatherContact || ''}
+              />
+
+              <ContactQuick
+                icon={<Phone size={15} />}
+                label="Emergencia"
+                value={student.emergencyContact || 'Sin cargar'}
+                detail=""
+              />
+
+              <ContactQuick
+                icon={<Mail size={15} />}
+                label="Email"
+                value={student.email || 'Sin cargar'}
+                detail=""
+              />
+            </div>
+          </section>
+
+          <section className="bg-white rounded-2xl border border-slate-200 p-4">
+            <p className="text-[9px] font-black uppercase tracking-widest text-slate-400 mb-3">
+              Ubicación
+            </p>
+
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-violet-50 text-violet-600">
+                <MapPin size={17} />
+              </div>
+
+              <div>
+                <p className="text-xs font-black text-slate-700">
+                  {student.address || 'Sin dirección registrada'}
+                </p>
+                <p className="text-[10px] font-bold text-slate-400 mt-1">
+                  {student.city || 'Sin localidad registrada'}
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {safeDriveFolderUrl && (
+            <section className="rounded-2xl border border-blue-200 bg-blue-50/60 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <p className="text-[9px] font-black uppercase tracking-widest text-blue-700">
+                  Carpeta digital
+                </p>
+                <p className="mt-1 text-xs text-slate-600">
+                  Documentación y archivos del {personLabel}
+                </p>
+              </div>
+              <a
+                href={safeDriveFolderUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-black text-white hover:bg-blue-700 transition"
+              >
+                <ExternalLink size={15} />
+                Abrir carpeta de Drive
+              </a>
+            </section>
+          )}
+
+          {groupsForStudent.length > 0 && (
+            <section className="bg-violet-50/60 border border-violet-100 rounded-2xl p-4">
+              <p className="text-[9px] font-black uppercase tracking-widest text-violet-600 mb-3">
+                {institutionMode === 'day_center'
+                  ? 'Participación actual'
+                  : institutionMode === 'clinic'
+                  ? 'Espacios actuales'
+                  : 'Asignación actual'}
+              </p>
+
+              <div className="flex flex-wrap gap-2">
+                {groupsForStudent.map(item => (
+                  <span
+                    key={`${item.group.id}-${item.turn?.id || 'sin-turno'}`}
+                    className="px-3 py-2 rounded-xl bg-white border border-violet-100 text-xs font-black text-slate-700"
+                  >
+                    {item.group.name}
+                    {item.turn?.name
+                      ? ` · ${item.turn.name}`
+                      : ''}
+                  </span>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+
+        <div className="p-4 border-t border-slate-100 flex flex-col sm:flex-row gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenBitacora}
+            className="flex-1 px-4 py-3 rounded-xl bg-emerald-50 text-emerald-700 font-black text-xs flex items-center justify-center gap-2 hover:bg-emerald-100 transition"
+          >
+            <Zap size={16} />
+            Bitácora Express
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenFullLegajo}
+            className="flex-1 px-4 py-3 rounded-xl bg-violet-600 text-white font-black text-xs flex items-center justify-center gap-2 hover:bg-violet-700 transition"
+          >
+            <ChevronRight size={16} />
+            Ver legajo completo
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MiniInfo({
+  icon,
+  label,
+  value
+}) {
+  return (
+    <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3">
+      <div className="flex items-center gap-2 text-violet-500">
+        {icon}
+        <span className="text-[8px] font-black uppercase tracking-widest text-slate-400">
+          {label}
+        </span>
+      </div>
+      <p className="text-xs font-black text-slate-700 mt-2 break-words">
+        {value}
+      </p>
+    </div>
+  );
+}
+
+function ContactQuick({
+  icon,
+  label,
+  value,
+  detail
+}) {
+  return (
+    <div className="flex items-start gap-2">
+      <div className="text-violet-500 mt-0.5">
+        {icon}
+      </div>
+
+      <div className="min-w-0">
+        <p className="text-[8px] font-black uppercase tracking-widest text-slate-400">
+          {label}
+        </p>
+        <p className="text-xs font-black text-slate-700 mt-1 break-words">
+          {value}
+        </p>
+        {detail && (
+          <p className="text-[10px] font-bold text-blue-600 mt-0.5 break-words">
+            {detail}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function BitacoraExpressModal({
+  student,
+  entries,
+  personLabel,
+  isWriting,
+  newNote,
+  setNewNote,
+  setIsWriting,
+  saving,
+  onClose,
+  onQuickIncident,
+  onSaveNote,
+  editingEntry,
+  editingText,
+  setEditingText,
+  onStartEdit,
+  onSaveEdit,
+  onCancelEdit,
+  onDelete,
+  onPrint
+}) {
+  const sortedEntries = [...entries].sort(
+    (a, b) =>
+      new Date(b.date || 0) -
+      new Date(a.date || 0)
+  );
+
+  return (
+    <div className="fixed inset-0 z-[800] bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <div className="bg-white rounded-t-3xl sm:rounded-[32px] w-full max-w-2xl max-h-[96dvh] sm:max-h-[92vh] overflow-hidden shadow-2xl flex flex-col">
+
+        <div className="p-5 md:p-6 border-b border-slate-100 flex items-center justify-between gap-4 shrink-0">
+          <div>
+            <h3 className="text-xl font-black text-slate-900 uppercase italic">
+              Bitácora Express
+            </h3>
+            <p className="text-xs font-bold text-slate-500 mt-1">
+              {student.firstName} {student.lastName}
+              {' · '}
+              {personLabel}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onPrint}
+              className="min-h-10 min-w-10 p-2.5 rounded-xl bg-violet-50 text-violet-700 hover:bg-violet-100 transition"
+              title="Imprimir bitácora"
+            >
+              <Printer size={19} />
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2.5 rounded-xl bg-slate-100 text-slate-500 hover:text-red-500 transition"
+            >
+              <X size={20} />
+            </button>
+          </div>
+        </div>
+
+        <div className="p-5 border-b border-slate-100 bg-slate-50 shrink-0">
+          {!isWriting ? (
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+              {INCIDENT_TYPES.map(incident => (
+                <button
+                  type="button"
+                  key={incident.label}
+                  disabled={saving}
+                  onClick={() =>
+                    onQuickIncident(
+                      incident
+                    )
+                  }
+                  className={`min-h-[78px] rounded-2xl border-2 flex flex-col items-center justify-center gap-1 px-2 py-3 transition active:scale-95 disabled:opacity-50 ${incident.className}`}
+                >
+                  <span className="text-xl leading-none">
+                    {incident.emoji}
+                  </span>
+                  <span className="text-[8px] font-black uppercase tracking-tight text-center leading-tight">
+                    {incident.label}
+                  </span>
+                </button>
+              ))}
+
+              <button
+                type="button"
+                onClick={() =>
+                  setIsWriting(true)
+                }
+                className="col-span-2 md:col-span-4 py-3 rounded-2xl bg-slate-900 text-white text-[10px] font-black uppercase tracking-wider hover:bg-slate-800 transition flex items-center justify-center gap-2"
+              >
+                <Edit3 size={14} />
+                Redactar nota escrita
+              </button>
+            </div>
+          ) : (
+            <div>
+              <textarea
+                autoFocus
+                value={newNote}
+                onChange={event =>
+                  setNewNote(
+                    event.target.value
+                  )
+                }
+                placeholder="¿Qué pasó? Escribí un registro breve..."
+                className="w-full h-28 p-3 rounded-2xl bg-white border border-slate-200 outline-none focus:border-violet-400 focus:ring-2 focus:ring-violet-100 text-sm font-medium resize-none"
+              />
+
+              <div className="flex gap-2 mt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsWriting(false);
+                    setNewNote('');
+                  }}
+                  className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-500 text-xs font-black"
+                >
+                  Cancelar
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onSaveNote}
+                  disabled={
+                    saving ||
+                    !newNote.trim()
+                  }
+                  className="flex-[2] py-2.5 rounded-xl bg-violet-600 text-white text-xs font-black disabled:opacity-50"
+                >
+                  {saving
+                    ? 'Guardando...'
+                    : 'Guardar nota'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-3">
+          <div className="flex items-center justify-between gap-3 mb-1">
+            <p className="text-[9px] font-black uppercase tracking-widest text-slate-400">
+              Registros
+            </p>
+
+            <span className="text-[9px] font-black uppercase tracking-widest bg-slate-100 text-slate-500 px-2.5 py-1 rounded-full">
+              {sortedEntries.length}
+            </span>
+          </div>
+
+          {sortedEntries.length === 0 ? (
+            <div className="py-10 text-center border border-dashed border-slate-200 rounded-2xl">
+              <Zap size={26} className="mx-auto text-slate-300" />
+              <p className="text-xs font-bold text-slate-400 mt-2">
+                Todavía no hay registros.
+              </p>
+            </div>
+          ) : (
+            sortedEntries.map(entry => {
+              const tone =
+                entry.severity ===
+                'positive'
+                  ? 'border-emerald-200 bg-emerald-50/70'
+                  : entry.severity ===
+                    'high'
+                  ? 'border-red-200 bg-red-50/70'
+                  : 'border-orange-200 bg-orange-50/70';
+
+              const editing =
+                editingEntry?.id ===
+                entry.id;
+
+              return (
+                <div
+                  key={entry.id}
+                  className={`rounded-2xl border p-3.5 ${tone}`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[8px] font-black uppercase tracking-widest text-slate-500">
+                          {entry.type ||
+                            'Registro'}
+                        </span>
+                        <span className="text-[8px] font-bold text-slate-400">
+                          {formatDateTime(
+                            entry.date
+                          )}
+                        </span>
+                      </div>
+
+                      {editing ? (
+                        <div className="mt-2">
+                          <textarea
+                            value={
+                              editingText
+                            }
+                            onChange={event =>
+                              setEditingText(
+                                event.target
+                                  .value
+                              )
+                            }
+                            className="w-full p-3 rounded-xl bg-white border border-slate-200 text-sm font-medium outline-none focus:border-violet-400 resize-none"
+                            rows={3}
+                          />
+
+                          <div className="flex gap-2 mt-2">
+                            <button
+                              type="button"
+                              onClick={
+                                onCancelEdit
+                              }
+                              className="px-3 py-2 rounded-lg bg-slate-100 text-slate-500 text-[10px] font-black"
+                            >
+                              Cancelar
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={
+                                onSaveEdit
+                              }
+                              disabled={
+                                !editingText.trim()
+                              }
+                              className="px-3 py-2 rounded-lg bg-violet-600 text-white text-[10px] font-black disabled:opacity-50"
+                            >
+                              Guardar cambios
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <p className="text-sm font-black text-slate-800 leading-snug mt-2">
+                            {entry.text ||
+                              entry.type}
+                          </p>
+
+                          <p className="text-[9px] font-bold uppercase text-slate-400 mt-2">
+                            Registrado por:{' '}
+                            {entry.author ||
+                              'Usuario'}
+                          </p>
+                        </>
+                      )}
+                    </div>
+
+                    {!editing && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onStartEdit(
+                              entry
+                            )
+                          }
+                          className="p-2 rounded-lg bg-white/80 text-slate-500 hover:text-violet-600 transition"
+                          title="Editar registro"
+                        >
+                          <Edit3 size={14} />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onDelete(entry)
+                          }
+                          className="p-2 rounded-lg bg-white/80 text-slate-500 hover:text-red-600 transition"
+                          title="Eliminar registro"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function GroupDetailModal({
+  group,
+  institutionMode,
+  groupLabel = 'grupo',
+  personLabelPlural,
+  messages,
+  onClose,
+  onOpenStudent,
+  onOpenBitacora,
+  onAddComment,
+  onOpenDrive,
+  onManageMembers,
+  onEdit
+}) {
+  const members = [...(group.students || [])].sort(
+    (a, b) =>
+      (a.lastName || '').localeCompare(
+        b.lastName || ''
+      )
+  );
+
+  const groupSubtitle = [
+    group.turnLabels?.join(' · '),
+    institutionMode === 'school'
+      ? group.levelId
+      : '',
+    institutionMode === 'school'
+      ? group.sectionId
+      : '',
+    group.classroom
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  return (
+    <div className="fixed inset-0 z-[600] bg-slate-900/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-3 md:p-5">
+      <div className="bg-white rounded-t-3xl sm:rounded-[28px] md:rounded-[34px] w-full max-w-7xl h-[96dvh] sm:h-[92vh] max-h-[96dvh] sm:max-h-[92vh] overflow-hidden shadow-2xl flex flex-col">
+
+        <div className="p-5 md:p-6 border-b border-slate-100 flex items-center justify-between gap-4 shrink-0">
+          <div className="min-w-0 flex items-center gap-4">
+            <div className="w-12 h-12 rounded-2xl bg-violet-100 text-violet-700 flex items-center justify-center shrink-0">
+              <Users size={23} />
+            </div>
+
+            <div className="min-w-0">
+              <h2 className="text-lg sm:text-2xl font-black text-slate-900 uppercase italic truncate">
+                {group.name}
+              </h2>
+
+              <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 mt-1 truncate">
+                {groupSubtitle || 'Organización institucional'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {group.institucionalDrive && (
+              <button
+                type="button"
+                onClick={onOpenDrive}
+                className="min-h-10 px-2.5 sm:px-3.5 py-2.5 rounded-xl bg-blue-50 text-blue-700 text-xs font-black flex items-center gap-1.5 hover:bg-blue-100 transition"
+              >
+                <ExternalLink size={15} />
+                <span className="hidden sm:inline">Drive</span>
+              </button>
+            )}
+
+            {onEdit && (
+              <button
+                type="button"
+                onClick={onEdit}
+                className="p-2.5 rounded-xl bg-violet-50 text-violet-700 hover:bg-violet-100 transition"
+                title="Editar"
+              >
+                <Edit3 size={18} />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2.5 rounded-xl bg-slate-100 text-slate-500 hover:text-red-500 transition"
+            >
+              <X size={20} />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
+
+          {/* INTEGRANTES */}
+          <div className="w-full lg:w-[48%] lg:min-h-0 border-r-0 lg:border-r border-b lg:border-b-0 border-slate-100 lg:overflow-y-auto bg-slate-50/70 p-3 sm:p-5 md:p-6">
+
+           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+              <div>
+                <p className="text-[9px] font-black uppercase tracking-widest text-violet-500">
+                  Integrantes
+                </p>
+                <h3 className="text-lg font-black text-slate-900 mt-1">
+                  {group.students.length} {personLabelPlural}
+                </h3>
+              </div>
+
+              {onManageMembers ? (
+                <button
+                  type="button"
+                  onClick={onManageMembers}
+                  className="min-h-11 w-full sm:w-auto justify-center px-3.5 py-2 rounded-xl bg-violet-600 text-white text-xs font-black flex items-center gap-1.5 hover:bg-violet-700 transition shadow-sm"
+                >
+                  <UserPlus size={15} />
+                  Sumar / quitar {personLabelPlural}
+                </button>
+              ) : (
+                <span className="text-[9px] font-black uppercase tracking-widest text-slate-400 bg-white border border-slate-200 px-2.5 py-1.5 rounded-full">
+                  Click para ver datos
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              {members.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
+                  <UsersRound size={28} className="mx-auto text-slate-300" />
+                  <p className="text-xs font-bold text-slate-400 mt-2">
+                    Todavía no hay personas asignadas a este {institutionMode === 'day_center' ? 'taller' : 'grupo'}.
+                  </p>
+                </div>
+              ) : (
+                members.map(person => (
+                  <div
+                    key={person.id}
+                    className="bg-white rounded-2xl border border-slate-200 p-3 flex items-center gap-2.5 sm:gap-3 shadow-sm"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenStudent(person)
+                      }
+                      className="w-12 h-12 rounded-xl bg-violet-100 overflow-hidden shrink-0 flex items-center justify-center text-violet-600 font-black"
+                    >
+                      {person.photoUrl ? (
+                        <img
+                          src={person.photoUrl}
+                          alt=""
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        (person.firstName?.[0] || '?').toUpperCase()
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenStudent(person)
+                      }
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <p className="text-xs font-black uppercase text-slate-800 truncate">
+                        {person.lastName || ''}, {person.firstName || ''}
+                      </p>
+                      <div className="flex flex-wrap gap-x-2 gap-y-1 mt-1">
+                        <span className="text-[9px] font-black uppercase text-violet-500">
+                          {calculateAge(person.birthDate) ?? '-'} años
+                        </span>
+                        {person.dni && (
+                          <span className="text-[9px] font-bold text-slate-400">
+                            DNI {person.dni}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenBitacora(person)
+                      }
+                      className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 border border-amber-100 hover:bg-amber-100 transition flex items-center justify-center shrink-0"
+                      title="Abrir Bitácora Express"
+                    >
+                      <Zap size={19} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* MURO */}
+          <div className="w-full lg:flex-1 lg:min-h-0 flex flex-col bg-slate-50 min-h-[420px]">
+            <div className="p-3 sm:p-5 md:p-6 bg-white border-b border-slate-100 shrink-0 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="p-2 rounded-xl bg-orange-500 text-white">
+                  <MessageSquare size={17} />
+                </div>
+                <div>
+                  <p className="text-[9px] font-black uppercase tracking-widest text-orange-500">
+                    Comunicación interna
+                  </p>
+                  <h3 className="text-lg font-black text-slate-900 mt-0.5">
+                    Muro del {institutionMode === 'day_center' ? 'taller' : 'grupo'}
+                  </h3>
+                </div>
+              </div>
+
+              <span className="text-[8px] font-black uppercase tracking-widest bg-slate-100 text-slate-400 px-2.5 py-1.5 rounded-full">
+                Novedades del equipo
+              </span>
+            </div>
+
+            <div className="flex-1 min-h-[180px] overflow-y-auto p-3 sm:p-5 md:p-8 space-y-3">
+              {messages.length === 0 ? (
+                <div className="h-full min-h-[300px] flex flex-col items-center justify-center text-center">
+                  <div className="w-20 h-20 rounded-full bg-slate-200 flex items-center justify-center">
+                    <MessageSquare size={30} className="text-slate-400" />
+                  </div>
+                  <p className="text-xs font-black uppercase text-slate-500 mt-4">
+                    El muro está vacío
+                  </p>
+                  <p className="text-[10px] font-bold text-slate-400 mt-1">
+                    Dejá la primera novedad del equipo.
+                  </p>
+                </div>
+              ) : (
+                messages.map(message => {
+                  const mine =
+                    message.authorId ===
+                    group.currentUserId;
+
+                  return (
+                    <div
+                      key={message.id}
+                      className="flex justify-start"
+                    >
+                      <div className="max-w-[90%] md:max-w-[78%] bg-white rounded-2xl border border-slate-200 shadow-sm p-4">
+                        <p className="text-[8px] font-black uppercase tracking-widest text-violet-500">
+                          {message.author || 'Usuario'}
+                          {' · '}
+                          {message.createdAt?.seconds
+                            ? new Date(
+                                message.createdAt.seconds * 1000
+                              ).toLocaleTimeString('es-AR', {
+                                hour: '2-digit',
+                                minute: '2-digit'
+                              })
+                            : 'Ahora'}
+                        </p>
+                        <p className="text-sm font-bold text-slate-700 leading-relaxed mt-1">
+                          {message.text}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="p-3 sm:p-4 md:p-5 bg-white border-t border-slate-100 shrink-0">
+              <form
+                onSubmit={onAddComment}
+                className="flex flex-col sm:flex-row gap-2"
+              >
+                <input
+                  name="comment"
+                  autoComplete="off"
+                  placeholder="Escribí una novedad importante para el equipo..."
+                  className="flex-1 p-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-semibold text-slate-700 outline-none focus:border-orange-300 focus:bg-white transition"
+                />
+                <button
+                  type="submit"
+                  className="min-h-11 sm:min-w-12 bg-orange-500 text-white p-3.5 rounded-2xl shadow-sm hover:bg-orange-600 transition flex items-center justify-center"
+                >
+                  <Send size={19} />
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+function ManageGroupMembersModal({
+  group,
+  allStudents,
+  turnOptions,
+  groupLabel,
+  personLabel,
+  personLabelPlural,
+  savingMemberId,
+  onToggleMember,
+  onClose
+}) {
+  const [search, setSearch] = useState('');
+  const groupTurnIds = Array.isArray(group.turnIds) && group.turnIds.length > 0
+    ? group.turnIds
+    : turnOptions[0]?.id
+    ? [turnOptions[0].id]
+    : [''];
+
+  const [selectedTurnId, setSelectedTurnId] = useState(groupTurnIds[0] || '');
+
+  const filtered = useMemo(() => {
+    const q = normalizeText(search);
+    return (allStudents || []).filter(student => {
+      if (!q) return true;
+      return normalizeText(
+        `${student.lastName || ''} ${student.firstName || ''} ${student.dni || ''}`
+      ).includes(q);
+    });
+  }, [allStudents, search]);
+
+  const isStudentInGroup = student => {
+    const assignments = student.groupAssignments || [];
+    return assignments.some(assignment =>
+      getAssignmentPlacements(assignment).some(
+        p =>
+          p.groupId === group.id &&
+          (!selectedTurnId || !p.turnId || p.turnId === selectedTurnId)
+      )
+    );
+  };
+
+  return (
+    <div className="fixed inset-0 z-[950] bg-slate-950/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <div className="bg-white rounded-t-3xl sm:rounded-[30px] w-full max-w-2xl max-h-[96dvh] sm:max-h-[88vh] flex flex-col overflow-hidden shadow-2xl">
+        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-4">
+          <div>
+            <p className="text-[10px] font-black uppercase tracking-widest text-violet-600">
+              Asignación directa · {group.name}
+            </p>
+            <h3 className="text-lg font-black text-slate-900 mt-0.5">
+              Sumar o quitar {personLabelPlural}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-xl bg-slate-100 text-slate-500 hover:text-red-500"
+          >
+            <X size={19} />
+          </button>
+        </div>
+
+        <div className="p-4 border-b border-slate-100 bg-slate-50 space-y-3">
+          {groupTurnIds.length > 1 && (
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[10px] font-black uppercase text-slate-400">
+                Turno / franja:
+              </span>
+              {groupTurnIds.map(tid => {
+                const tName =
+                  turnOptions.find(t => t.id === tid)?.name || tid;
+                return (
+                  <button
+                    key={tid}
+                    type="button"
+                    onClick={() => setSelectedTurnId(tid)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-black transition ${
+                      selectedTurnId === tid
+                        ? 'bg-violet-600 text-white'
+                        : 'bg-white border border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {tName}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="relative">
+            <Search
+              size={16}
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400"
+            />
+            <input
+              type="search"
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder={`Buscar ${personLabel} por apellido, nombre o DNI...`}
+              className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border border-slate-200 text-xs font-bold outline-none focus:border-violet-400"
+            />
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-2">
+          {filtered.length === 0 ? (
+            <p className="text-center text-xs font-bold text-slate-400 py-8">
+              No se encontraron {personLabelPlural}.
+            </p>
+          ) : (
+            filtered.map(student => {
+              const assigned = isStudentInGroup(student);
+              const busy = savingMemberId === student.personId;
+
+              return (
+                <div
+                  key={student.personId}
+                  className={`flex items-center justify-between gap-3 p-3 rounded-2xl border transition ${
+                    assigned
+                      ? 'border-emerald-200 bg-emerald-50/60'
+                      : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-black text-slate-800 truncate">
+                      {student.lastName}, {student.firstName}
+                    </p>
+                    <p className="text-[10px] font-semibold text-slate-400">
+                      DNI: {student.dni || 'Sin dato'}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      onToggleMember(student, group, selectedTurnId)
+                    }
+                    className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition shrink-0 ${
+                      assigned
+                        ? 'bg-white border border-red-200 text-red-600 hover:bg-red-50'
+                        : 'bg-violet-600 text-white hover:bg-violet-700'
+                    } disabled:opacity-50`}
+                  >
+                    {busy ? (
+                      'Guardando…'
+                    ) : assigned ? (
+                      <>
+                        <X size={14} /> Quitar
+                      </>
+                    ) : (
+                      <>
+                        <Check size={14} /> Sumar al {groupLabel}
+                      </>
+                    )}
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="p-4 border-t border-slate-100 bg-white flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-5 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-black"
+          >
+            Listo
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+function GroupFormModal({
+  editingGroup,
+  institutionMode,
+  groupLabel,
+  groupLabelPlural,
+  turnOptions,
+  scheduleTypeOptions,
+  roleOptions,
+  normalizeRoles,
+  staffList,
+  staffSelections,
+  setStaffSelections,
+  onClose,
+  onSubmit,
+  saving
+}) {
+  const isSchool =
+    institutionMode === 'school';
+
+  return (
+    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[900] flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <form
+        onSubmit={onSubmit}
+        className="bg-white rounded-t-3xl sm:rounded-[32px] w-full max-w-3xl max-h-[96dvh] sm:max-h-[92vh] overflow-hidden shadow-2xl flex flex-col"
+      >
+        <div className="px-4 py-4 sm:px-6 sm:py-5 border-b border-slate-100 flex items-start justify-between gap-3 shrink-0">
+          <div>
+            <p className="text-[10px] font-black text-violet-500 uppercase tracking-[0.2em]">
+              Organización institucional
+            </p>
+
+            <h3 className="text-xl sm:text-2xl font-black text-slate-900 mt-1">
+              {editingGroup.isNew
+                ? `Crear ${groupLabel}`
+                : `Editar ${groupLabel}`}
+            </h3>
+
+            <p className="text-xs text-slate-400 mt-1">
+              {institutionMode === 'day_center'
+                ? 'El taller existe independientemente de las personas. La participación se refleja desde los legajos.'
+                : institutionMode === 'clinic'
+                ? 'El espacio existe independientemente de las personas atendidas.'
+                : 'El grupo existe independientemente de los estudiantes. Las personas se asignan por rol.'}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2.5 rounded-xl bg-slate-100 text-slate-500 hover:text-red-500 transition"
+          >
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+
+          <section>
+            <SectionHeading
+              icon={<Grid size={16} />}
+              title="Identificación"
+            />
+
+            <div className="grid md:grid-cols-2 gap-4">
+              <label className="block md:col-span-2">
+                <span className={fieldLabelClass}>
+                  {institutionMode === 'day_center'
+                    ? 'Nombre del taller / grupo'
+                    : institutionMode === 'clinic'
+                    ? 'Nombre del espacio / equipo'
+                    : 'Nombre del grupo'}
+                </span>
+                <input
+                  name="groupName"
+                  defaultValue={
+                    editingGroup.name || ''
+                  }
+                  required
+                  className={fieldInputClass}
+                  placeholder={
+                    institutionMode === 'day_center'
+                      ? 'Ej.: Taller de Cocina'
+                      : institutionMode === 'clinic'
+                      ? 'Ej.: Consultorio 2'
+                      : 'Ej.: 3° A'
+                  }
+                />
+              </label>
+
+              <label className="block md:col-span-2">
+                <span className={fieldLabelClass}>
+                  Sede / establecimiento
+                </span>
+                <input
+                  name="siteId"
+                  defaultValue={
+                    editingGroup.siteId || ''
+                  }
+                  className={fieldInputClass}
+                  placeholder="Sede"
+                />
+              </label>
+
+              {isSchool && (
+                <>
+                  <label className="block">
+                    <span className={fieldLabelClass}>
+                      Nivel
+                    </span>
+                    <input
+                      name="levelId"
+                      defaultValue={
+                        editingGroup.levelId || ''
+                      }
+                      className={fieldInputClass}
+                      placeholder="Nivel"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <span className={fieldLabelClass}>
+                      Sección
+                    </span>
+                    <input
+                      name="sectionId"
+                      defaultValue={
+                        editingGroup.sectionId || ''
+                      }
+                      className={fieldInputClass}
+                      placeholder="Sección"
+                    />
+                  </label>
+                </>
+              )}
+
+              <label className="block">
+                <span className={fieldLabelClass}>
+                  Aula / espacio
+                </span>
+                <input
+                  name="classroom"
+                  defaultValue={
+                    editingGroup.classroom || ''
+                  }
+                  className={fieldInputClass}
+                  placeholder="Ej.: SUM"
+                />
+              </label>
+
+              {isSchool && (
+                <label className="block">
+                  <span className={fieldLabelClass}>
+                    Jornada del grupo
+                  </span>
+                  <select
+                    name="scheduleType"
+                    defaultValue={
+                      editingGroup.scheduleType ||
+                      scheduleTypeOptions[0]?.id ||
+                      ''
+                    }
+                    className={fieldInputClass}
+                  >
+                    <option value="">
+                      Seleccionar
+                    </option>
+                    {scheduleTypeOptions.map(
+                      option => (
+                        <option
+                          key={option.id}
+                          value={option.id}
+                        >
+                          {option.name}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </label>
+              )}
+            </div>
+          </section>
+
+          <section>
+            <SectionHeading
+              icon={<Clock3 size={16} />}
+              title={
+                institutionMode === 'school'
+                  ? 'Turnos'
+                  : 'Franjas / turnos'
+              }
+            />
+
+            {turnOptions.length === 0 ? (
+              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-100 text-xs font-bold text-amber-700">
+                No hay turnos configurados en la institución.
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {turnOptions.map(
+                  turnOption => (
+                    <label
+                      key={turnOption.id}
+                      className="flex items-center gap-2 px-3 py-2.5 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        name="turnId"
+                        value={turnOption.id}
+                        defaultChecked={(
+                          editingGroup.turnIds || []
+                        ).includes(
+                          turnOption.id
+                        )}
+                        className="accent-violet-600"
+                      />
+                      <span className="text-xs font-bold text-slate-600">
+                        {turnOption.name}
+                      </span>
+                    </label>
+                  )
+                )}
+              </div>
+            )}
+          </section>
+
+          <section>
+            <SectionHeading
+              icon={<Settings2 size={16} />}
+              title="Roles habilitados"
+            />
+
+            <p className="text-xs text-slate-400 mb-4">
+              Los roles salen de Configuración. Los roles marcados como obligatorios se mantienen habilitados.
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {roleOptions.map(role => {
+                const checked =
+                  normalizeRoles(
+                    editingGroup.enabledRoles ||
+                      []
+                  ).includes(
+                    role.id
+                  );
+
+                const required =
+                  Boolean(
+                    role.requiredForGroup
+                  );
+
+                return (
+                  <label
+                    key={role.id}
+                    className={`flex items-center justify-between p-3 rounded-xl border ${
+                      checked
+                        ? 'border-violet-200 bg-violet-50'
+                        : 'border-slate-200 bg-slate-50'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        name="roleId"
+                        value={role.id}
+                        defaultChecked={
+                          checked
+                        }
+                        disabled={
+                          required
+                        }
+                        className="accent-violet-600"
+                      />
+                      <span className="text-xs font-black text-slate-700">
+                        {role.name}
+                      </span>
+                    </span>
+
+                    {required && (
+                      <span className="text-[8px] font-black uppercase text-violet-500">
+                        Obligatorio
+                      </span>
+                    )}
+                  </label>
+                );
+              })}
+            </div>
+          </section>
+
+          <section>
+            <SectionHeading
+              icon={<UserPlus size={16} />}
+              title="Personal asignado"
+            />
+
+            <div className="space-y-2">
+              {normalizeRoles(
+                editingGroup.enabledRoles || []
+              ).map(roleId => (
+                <div
+                  key={roleId}
+                  className="grid md:grid-cols-[1fr_1.5fr] items-center gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200"
+                >
+                  <span className="text-[10px] font-black uppercase text-slate-500">
+                    {roleOptions.find(
+                      role =>
+                        role.id ===
+                        roleId
+                    )?.name ||
+                      roleId}
+                  </span>
+
+                  <select
+                    value={
+                      staffSelections[
+                        roleId
+                      ] || ''
+                    }
+                    onChange={event =>
+                      setStaffSelections(
+                        previous => ({
+                          ...previous,
+                          [roleId]:
+                            event.target
+                              .value
+                        })
+                      )
+                    }
+                    className="p-2.5 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-700 outline-none"
+                  >
+                    <option value="">
+                      Sin asignar
+                    </option>
+
+                    {staffList
+                      .slice()
+                      .sort((a, b) =>
+                        (
+                          a.fullName ||
+                          `${a.lastName || ''}, ${a.firstName || ''}`
+                        ).localeCompare(
+                          b.fullName ||
+                            `${b.lastName || ''}, ${b.firstName || ''}`
+                        )
+                      )
+                      .map(person => (
+                        <option
+                          key={person.id}
+                          value={person.id}
+                        >
+                          {person.fullName ||
+                            `${person.lastName || ''}, ${person.firstName || ''}`}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              ))}
+            </div>
+
+            {staffList.length === 0 && (
+              <div className="mt-3 p-3 rounded-xl bg-amber-50 border border-amber-100 text-xs text-amber-700">
+                Todavía no hay personal cargado. {groupLabel.charAt(0).toUpperCase() + groupLabel.slice(1)} puede crearse igual.
+              </div>
+            )}
+          </section>
+
+          <section>
+            <SectionHeading
+              icon={<ExternalLink size={16} />}
+              title="Documentación"
+            />
+
+            <label className="block">
+              <span className={fieldLabelClass}>
+                Drive institucional
+              </span>
+              <input
+                name="institucionalDrive"
+                defaultValue={
+                  editingGroup.institucionalDrive || ''
+                }
+                className={`${fieldInputClass} bg-blue-50 border-blue-100`}
+                placeholder="Pegá aquí el enlace de Drive"
+              />
+            </label>
+          </section>
+        </div>
+
+        <div className="p-3 sm:p-4 border-t border-slate-100 flex flex-col-reverse sm:flex-row gap-2 sm:gap-3 shrink-0 bg-white">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 py-3.5 bg-slate-100 text-slate-500 rounded-xl font-black uppercase text-xs hover:bg-slate-200 transition"
+          >
+            Cancelar
+          </button>
+
+          <button
+            type="submit"
+            disabled={saving}
+            className="flex-[2] py-3.5 bg-violet-600 text-white rounded-xl font-black uppercase text-xs shadow-lg disabled:opacity-60 flex items-center justify-center gap-2"
+          >
+            <Save size={16} />
+            {saving
+              ? 'Guardando...'
+              : editingGroup.isNew
+              ? `Crear ${groupLabel}`
+              : 'Guardar cambios'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function SectionHeading({
+  icon,
+  title
+}) {
+  return (
+    <div className="flex items-center gap-2 pb-2 mb-3 border-b border-slate-100">
+      <div className="p-2 rounded-lg bg-violet-50 text-violet-600">
+        {icon}
+      </div>
+      <h4 className="text-sm font-black text-slate-800">
+        {title}
+      </h4>
+    </div>
+  );
+}
+
+const PRINT_FIELD_OPTIONS = [
+  { key: 'photo', label: 'Foto' },
+  { key: 'fullName', label: 'Nombre y apellido' },
+  { key: 'dni', label: 'DNI' },
+  { key: 'birthDate', label: 'Fecha de nacimiento' },
+  { key: 'age', label: 'Edad' },
+  { key: 'level', label: 'Nivel / trayectoria' },
+  { key: 'healthInsurance', label: 'Obra social' },
+  { key: 'address', label: 'Domicilio y localidad' },
+  { key: 'phoneEmail', label: 'Teléfono y correo' },
+  { key: 'familyContacts', label: 'Referentes familiares' },
+  { key: 'emergencyContact', label: 'Contacto de emergencia' },
+  { key: 'cud', label: 'Número y vencimiento del CUD' }
+];
+
+function PrintOptionsModal({
+  printMode,
+  setPrintMode,
+  onClose,
+  onConfirm,
+  groupLabelPlural,
+  personLabelPlural,
+  printFields,
+  setPrintFields,
+  brandPrimary = '#6d28d9',
+  brandPrimarySoft = 'rgba(109, 40, 217, 0.10)'
+}) {
+  const hasSelectedField = PRINT_FIELD_OPTIONS.some(option => printFields?.[option.key]);
+
+  return (
+    <div className="fixed inset-0 bg-black/60 z-[1000] flex items-center justify-center p-4 backdrop-blur-sm">
+      <div className="bg-white rounded-[32px] w-full max-w-xl max-h-[90vh] overflow-y-auto p-6 md:p-7 shadow-2xl border-t-8" style={{ borderTopColor: brandPrimary }}>
+        <p className="text-[9px] font-black uppercase tracking-widest" style={{ color: brandPrimary }}>
+          Imprimir
+        </p>
+
+        <h3 className="text-xl font-black text-slate-900 uppercase italic mt-1">
+          Elegí qué querés imprimir
+        </h3>
+
+        <div className="flex flex-col gap-3 mt-5">
+          <button
+            type="button"
+            onClick={() => setPrintMode('students')}
+            className="p-4 rounded-2xl border-2 text-left transition"
+            style={printMode === 'students'
+              ? { borderColor: brandPrimary, backgroundColor: brandPrimarySoft }
+              : { borderColor: '#f1f5f9' }}
+          >
+            <p className="font-black text-xs uppercase text-slate-800">
+              Listado de {personLabelPlural}
+            </p>
+            <p className="text-[10px] text-slate-500 mt-1">
+              Elegí qué datos personales aparecen en cada {groupLabelPlural}.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setPrintMode('staff')}
+            className="p-4 rounded-2xl border-2 text-left transition"
+            style={printMode === 'staff'
+              ? { borderColor: brandPrimary, backgroundColor: brandPrimarySoft }
+              : { borderColor: '#f1f5f9' }}
+          >
+            <p className="font-black text-xs uppercase text-slate-800">
+              Organización de personal
+            </p>
+            <p className="text-[10px] text-slate-500 mt-1">
+              Equipo, turnos y espacios por {groupLabelPlural}.
+            </p>
+          </button>
+        </div>
+
+        {printMode === 'students' && (
+          <div className="mt-5 rounded-2xl border p-4" style={{ borderColor: `${brandPrimary}35`, backgroundColor: brandPrimarySoft }}>
+            <div className="mb-3">
+              <p className="text-xs font-black uppercase" style={{ color: brandPrimary }}>
+                Información a incluir
+              </p>
+              <p className="text-[10px] text-slate-500 mt-1">
+                Estas opciones se aplican tanto al imprimir todos los grupos como al imprimir un solo grupo.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2">
+              {PRINT_FIELD_OPTIONS.map(option => (
+                <label key={option.key} className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer min-w-0">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(printFields?.[option.key])}
+                    onChange={event => setPrintFields(previous => ({
+                      ...previous,
+                      [option.key]: event.target.checked
+                    }))}
+                    className="h-4 w-4 shrink-0"
+                    style={{ accentColor: brandPrimary }}
+                  />
+                  <span>{option.label}</span>
+                </label>
+              ))}
+            </div>
+
+            {!hasSelectedField && (
+              <p className="text-[10px] font-bold text-red-600 mt-3">
+                Seleccioná al menos un dato para generar el listado.
+              </p>
+            )}
+          </div>
+        )}
+
+        <div className="flex gap-2 mt-6">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 py-3 rounded-xl bg-slate-100 text-slate-500 font-black text-xs"
+          >
+            Cancelar
+          </button>
+
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={printMode === 'students' && !hasSelectedField}
+            className="flex-[2] py-3 rounded-xl text-white font-black text-xs shadow-lg disabled:opacity-40"
+            style={{ backgroundColor: brandPrimary }}
+          >
+            <span className="inline-flex items-center gap-2">
+              <Printer size={15} />
+              Confirmar e imprimir
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const fieldLabelClass =
+  'text-[10px] font-black text-slate-400 uppercase tracking-widest';
+const fieldInputClass =
+  'mt-1 w-full p-3.5 bg-slate-50 rounded-xl font-bold text-sm outline-none border border-slate-200 focus:border-violet-400';
+
+if (typeof document !== 'undefined') {
+  // Estas clases se inyectan solamente si el proyecto todavía no las tiene.
+  // No afectan la lógica de la aplicación.
 }
